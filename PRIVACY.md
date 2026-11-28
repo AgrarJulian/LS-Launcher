@@ -10,10 +10,11 @@ Einstellungen und Hof-Profile werden lokal im Anwendungsdatenordner gespeichert.
 
 Agri Nexus liest und verändert für seine Funktionen `gameSettings.xml`, Mods, Savegames, Spiel-Logs und Shader-Caches. Vor Änderungen an `gameSettings.xml` legt es eine Sicherungskopie an.
 Savegame-Werte können im Live-&-Werkstatt-Tab bearbeitet werden. Vorher wird der komplette Slot als ZIP gesichert. Controller- und Grafik-Snapshots sowie Screenshot-Kontextdateien werden lokal gespeichert.
+Technische Fehler der App werden lokal im App-Protokoll gespeichert. Ein Fehlerbericht enthält dieses Protokoll (mit entfernten Benutzerordnerpfaden und erkannten Zugangsdaten), deine Beschreibung und den von dir gewählten Screenshot oder Videoclip. Agri Nexus erstellt die ZIP-Datei lokal und öffnet GitHub; sie wird erst übertragen, wenn du sie dort selbst anhängst und den Bericht absendest.
 
 ## Netzwerkverbindungen
 
-- Server- und ModHub-Prüfungen rufen die jeweiligen GIANTS- bzw. Farming Simulator-Dienste auf. Für die ModHub-Suche werden Mod-Titel und Versionen gesendet.
+- Server-Prüfungen rufen die jeweiligen GIANTS- bzw. Dedicated-Server-Dienste auf.
 - P2P-Sitzungen und RP-Lobbys verwenden PeerJS zur WebRTC-Signalisierung. Signalisierungsserver und Verbindungspartner können Verbindungsmetadaten und IP-Adressen sehen. Teilnehmer teilen in der Lobby ihren Spielernamen, Farm-/Aufgabenstatus und die vom Host gesetzten Serverdaten. Ausgewählte Mods sowie beim Profiltransfer das aktive Profil und zugeordnete Savegame werden direkt zwischen den Geräten übertragen.
 - Im RP-Tab werden virtuelle Kontostände, Arbeitszeiten, Hof-/Maschinenangebote, Lieferscheine, Feldnotizen und Event-Anmeldungen zwischen den Lobbygeräten geteilt. Eine vom Admin eingetragene HTTPS-Quelle für `careerSavegame.xml` wird minütlich abgefragt, solange die RP-Ansicht geöffnet ist; die Antwort wird lokal unter dem Profilordner im Unterordner `agri-nexus-admin` abgelegt.
 - Discord Rich Presence sendet den Spielstatus, den aktiven Profilnamen und die Anzahl der aktiven Mods an Discord, wenn Discord läuft und die RPC-Verbindung verfügbar ist.

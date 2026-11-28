@@ -17,7 +17,8 @@ function showRendererError(error) {
   card.append(title, detail);
   view.replaceChildren(card);
 }
-window.addEventListener('error', (event) => { if (!view.querySelector('.card')) showRendererError(event.error || event.message); });
+window.addEventListener('error', (event) => { api.reports.log(`UI-Fehler: ${event.message || event.error?.message || 'Unbekannter Fehler'}${event.error?.stack ? '\n' + event.error.stack : ''}`); if (!view.querySelector('.card')) showRendererError(event.error || event.message); });
+window.addEventListener('unhandledrejection', (event) => { const reason = event.reason; api.reports.log(`UI-Promise-Fehler: ${reason?.stack || reason?.message || String(reason)}`); });
 
 let cfg = null;
 let page = 'start';
@@ -29,6 +30,7 @@ let uiLanguage = 'de';
 const translations = {
   'Starten': 'Home', 'Hof Profile': 'Farm Profiles', 'Mods & Assets': 'Mods & Assets', 'Saves & Backups': 'Saves & Backups',
   'Community': 'Community', 'RP & Party Network': 'RP & Party Network', 'Partner': 'Partners', 'Werkzeuge': 'Tools',
+  'Fehler melden': 'Report a bug',
   'Live & Werkstatt': 'Live & Workshop', 'Log-Analyse': 'Log Analyzer', 'Rechner': 'Calculators', 'Server Status': 'Server Status',
   'Medien': 'Media', 'Screenshots': 'Screenshots', 'System': 'System', 'Einstellungen': 'Settings', 'Über uns': 'About',
   'Pfade und Verhalten des Launchers.': 'Launcher paths and behavior.', 'Pfade': 'Paths', 'Spiel (FarmingSimulator2025.exe)': 'Game (FarmingSimulator2025.exe)',
@@ -605,42 +607,7 @@ pages.profiles = {
 // Mods & Assets (Mod-Regal)
 // ---------------------------------------------------------------------------
 
-const M = { items: [], dir: '', source: '', file: '', filter: 'all', type: 'all', sort: 'name', q: '', limit: 80, conflicts: null, conflictMap: {}, hub: {}, hubRun: null, scroll: 0 };
-let modHubItems = [], modHubCategory = 'latest', modHubQuery = '', modHubDownloads = new Map(), modHubPane = 'browser';
-api.mods.onModhubDownload((job) => { modHubDownloads.set(job.id, job); if (page === 'mods') renderModHubDownloads(); });
-
-async function searchModHub() {
-  const box = document.getElementById('mh-results'); if (!box) return;
-  box.innerHTML = '<div class="card"><span class="spin"></span> ModHub wird durchsucht …</div>';
-  const result = await api.mods.modhubSearch({ query: modHubQuery, category: modHubCategory });
-  if (!result.ok) { box.innerHTML = `<div class="card">${emptyBox('ModHub nicht erreichbar', result.error || 'Bitte später erneut versuchen.')}</div>`; return; }
-  modHubItems = result.items || [];
-  renderModHubCards();
-}
-function renderModHubCards() {
-  const box = document.getElementById('mh-results'); if (!box) return;
-  if (!modHubItems.length) { box.innerHTML = `<div class="card">${emptyBox('Keine Mods gefunden', 'Suchbegriff oder Kategorie ändern.')}</div>`; return; }
-  const installed = new Set((M.items || []).map((m) => String(m.title || '').toLocaleLowerCase()));
-  box.innerHTML = `<div class="shot-grid">${modHubItems.map((m) => {
-    const exists = installed.has(String(m.title).toLocaleLowerCase());
-    return `<article class="card shot modhub-card">${m.image ? `<img src="${esc(m.image)}" loading="lazy" alt="${esc(m.title)}">` : ''}<b>${esc(m.title)}</b><small>${m.author ? 'von ' + esc(m.author) : 'Offizieller ModHub'} · Mod-ID ${esc(m.id)}</small><span class="chip ${exists ? 'ok' : 'info'}"><i></i>${exists ? 'Bereits installiert' : 'Installieren'}</span><div class="pc-actions"><button class="btn sm" data-mh-detail="${esc(m.id)}">Details</button><button class="btn sm primary" data-mh-install="${esc(m.id)}" ${exists ? 'disabled' : ''}>${exists ? 'Installiert' : 'Herunterladen'}</button></div></article>`;
-  }).join('')}</div>`;
-  box.querySelectorAll('[data-mh-detail]').forEach((b) => b.onclick = async () => {
-    const item = modHubItems.find((x) => x.id === b.dataset.mhDetail), detail = await api.mods.modhubDetails(b.dataset.mhDetail);
-    if (!detail.ok) return toast(detail.error, true);
-    openModal(`<h2>${esc(item?.title || detail.title || 'ModHub-Mod')}</h2><p>${esc(item?.author || '')}</p><p>Version: ${esc(detail.version || 'auf der ModHub-Seite angegeben')} · Dateigröße: ${esc(detail.size || 'wird beim Download ermittelt')}</p><p class="note">Quelle: offizieller GIANTS ModHub. ZIP-Datei wird vor der Installation auf modDesc.xml geprüft.</p><div class="modal-actions"><button class="btn" data-close>Schließen</button><button class="btn primary" data-install>Herunterladen &amp; installieren</button></div>`, true).el.querySelector('[data-install]').onclick = async (e) => { const r = await api.mods.modhubDownload(item.id); if (r.ok) { toast('Download zur Warteschlange hinzugefügt.'); e.currentTarget.closest('.overlay')?.remove(); modHubPane = 'downloads'; setModHubPane('downloads'); } else toast(r.error, true); };
-  });
-  box.querySelectorAll('[data-mh-install]').forEach((b) => b.onclick = async () => { const r = await api.mods.modhubDownload(b.dataset.mhInstall); if (!r.ok) toast(r.error, true); else { toast('Download zur Warteschlange hinzugefügt.'); modHubPane = 'downloads'; setModHubPane('downloads'); } });
-}
-function setModHubPane(pane) { modHubPane = pane; document.querySelectorAll('[data-mh-pane]').forEach((b) => b.classList.toggle('on', b.dataset.mhPane === pane)); const browser = document.getElementById('mh-browser'), downloads = document.getElementById('mh-downloads'); if (browser) browser.hidden = pane !== 'browser'; if (downloads) downloads.hidden = pane !== 'downloads'; if (pane === 'downloads') renderModHubDownloads(); }
-function renderModHubDownloads() {
-  const box = document.getElementById('mh-download-list'); if (!box) return;
-  const jobs = Array.from(modHubDownloads.values()).reverse();
-  if (!jobs.length) { box.innerHTML = emptyBox('Noch keine Downloads', 'Starte einen Download im ModHub Browser.'); return; }
-  box.innerHTML = jobs.map((j) => { const pct = j.total ? Math.min(100, Math.floor(j.received / j.total * 100)) : 0; const state = ({ queued: 'Warteschlange', downloading: 'Lädt …', paused: 'Pausiert', completed: 'Installiert', cancelled: 'Abgebrochen', error: 'Fehler' })[j.state] || j.state; return `<div class="card" style="margin-bottom:10px"><div class="status-row"><b class="grow">${esc(j.title)}</b><span class="chip ${j.state === 'completed' ? 'ok' : j.state === 'error' ? 'bad' : 'info'}">${esc(state)}</span></div><div class="progress"><i style="width:${pct}%"></i></div><small>${fmtSize(j.received)} / ${j.total ? fmtSize(j.total) : '–'} · ${j.speed ? fmtSize(j.speed) + '/s' : '–'} · ${j.eta ? 'ETA ' + fmtNum(j.eta, 0) + ' s' : ''}${j.error ? ' · ' + esc(j.error) : ''}</small><div class="pc-actions">${j.state === 'downloading' ? `<button class="btn sm" data-mh-control="pause" data-mh-id="${j.id}">Pausieren</button>` : j.state === 'paused' ? `<button class="btn sm" data-mh-control="resume" data-mh-id="${j.id}">Fortsetzen</button>` : ''}${['queued','downloading','paused'].includes(j.state) ? `<button class="btn sm danger" data-mh-control="cancel" data-mh-id="${j.id}">Abbrechen</button>` : ''}</div></div>`; }).join('');
-  box.querySelectorAll('[data-mh-control]').forEach((b) => b.onclick = async () => { const r = await api.mods.modhubControl(b.dataset.mhId, b.dataset.mhControl); if (!r.ok) toast(r.error, true); });
-}
-
+const M = { items: [], dir: '', source: '', file: '', filter: 'all', type: 'all', sort: 'name', q: '', limit: 80, conflicts: null, conflictMap: {}, scroll: 0 };
 function modType(m) {
   const explicit = String(m.category || '').toLowerCase();
   const text = `${m.id} ${m.title} ${m.description || ''} ${explicit}`.toLowerCase();
@@ -664,15 +631,6 @@ function problems(m) {
     errCount: errs.length + (m.logErrors || 0),
     warnCount: warns.length + (m.logWarnings || 0) + cf.length
   };
-}
-
-function hubChip(m) {
-  const h = M.hub[m.id];
-  if (!h) return '';
-  if (h.status === 'update') return `<span class="chip warn" title="Neueste ModHub-Version: ${esc(h.latest)}"><i></i>Update ${esc(h.latest)}</span>`;
-  if (h.status === 'current') return '<span class="chip ok"><i></i>ModHub aktuell</span>';
-  if (h.status === 'notfound') return '<span class="chip mute" title="Nicht im offiziellen ModHub gefunden"><i></i>Nicht im ModHub</span>';
-  return `<span class="chip mute" title="${esc(h.note || '')}"><i></i>ModHub ?</span>`;
 }
 
 function modCard(m) {
@@ -702,7 +660,7 @@ function modCard(m) {
       ${p.errCount ? `<span class="chip bad"><i></i>${p.errCount} Fehler</span>` : ''}
       ${p.warnCount ? `<span class="chip warn"><i></i>${p.warnCount} Warnung${p.warnCount > 1 ? 'en' : ''}</span>` : ''}
       ${m.multiplayer === false ? '<span class="chip info"><i></i>Nur Singleplayer</span>' : ''}
-      ${hubChip(m)}
+
     </div>
     ${note}
     <div class="mod-foot">
@@ -724,7 +682,6 @@ function filteredMods() {
       case 'off': return !m.enabled;
       case 'err': return p.errCount > 0;
       case 'warn': return p.warnCount > 0;
-      case 'update': return M.hub[m.id] && M.hub[m.id].status === 'update';
       case 'conflict': return p.cf.length > 0;
       default: return true;
     }
@@ -744,20 +701,18 @@ function modDetails(file) {
   const m = M.items.find((x) => x.file === file);
   if (!m) return;
   const p = problems(m);
-  const h = M.hub[m.id];
   const issues = [
     ...p.errs.map((e) => ({ s: 'bad', t: e.text })),
     ...(m.logErrors ? [{ s: 'bad', t: `${m.logErrors}× Fehler im Spiel-Log (siehe Log-Analyse)` }] : []),
     ...p.warns.map((e) => ({ s: 'warn', t: e.text })),
     ...(m.logWarnings ? [{ s: 'warn', t: `${m.logWarnings}× Warnung im Spiel-Log` }] : []),
     ...p.cf.map((t) => ({ s: 'warn', t })),
-    ...(h && h.status === 'update' ? [{ s: 'warn', t: `Neue Version im ModHub: ${h.latest} (installiert: ${m.version || 'unbekannt'})` }] : []),
     ...p.infos.map((e) => ({ s: 'info', t: e.text }))
   ];
   const md = openModal(
     `<div class="d-head">${iconEl(m, 'mod-icon big')}<div><h2>${esc(m.title)}</h2>
         <div class="mod-by">${m.author ? 'von ' + esc(m.author) : 'Modder unbekannt'}</div>
-        <div class="mod-badges" style="margin-top:8px"><span class="chip">${m.version ? 'v' + esc(m.version) : 'Version ?'}</span>${m.enabled ? '<span class="chip ok"><i></i>Aktiv</span>' : '<span class="chip mute"><i></i>Deaktiviert</span>'}${hubChip(m)}</div></div></div>
+        <div class="mod-badges" style="margin-top:8px"><span class="chip">${m.version ? 'v' + esc(m.version) : 'Version ?'}</span>${m.enabled ? '<span class="chip ok"><i></i>Aktiv</span>' : '<span class="chip mute"><i></i>Deaktiviert</span>'}</div></div></div>
      <div class="kv2">
        <div><small>Dateiname</small><span class="mono">${esc(m.file)}</span></div>
        <div><small>Mod-ID</small><span class="mono">${esc(m.id)}</span></div>
@@ -766,7 +721,6 @@ function modDetails(file) {
        <div><small>Typ</small><span>${m.kind === 'folder' ? 'Entpackter Ordner' : 'ZIP-Archiv'}</span></div>
        <div><small>Multiplayer</small><span>${m.multiplayer === null ? 'keine Angabe' : m.multiplayer ? 'Unterstützt' : 'Nicht unterstützt'}</span></div>
        <div><small>descVersion</small><span>${m.descVersion || '–'}</span></div>
-       <div><small>ModHub</small><span>${h ? (h.url ? `<a data-ext="${esc(h.url)}">${h.status === 'update' ? 'Update ' + esc(h.latest) : h.status === 'current' ? 'Aktuell' : 'Ansehen'}</a>` : esc(h.note || h.status)) : 'nicht geprüft'}</span></div>
      </div>
      ${m.description ? `<div class="sec-title">Beschreibung</div><div class="desc-box">${esc(m.description)}</div>` : ''}
      <div class="sec-title">Fehler &amp; Hinweise</div>
@@ -833,11 +787,10 @@ function drawSummary() {
   const on = M.items.filter((m) => m.enabled).length;
   const err = M.items.filter((m) => problems(m).errCount).length;
   const warn = M.items.filter((m) => !problems(m).errCount && problems(m).warnCount).length;
-  const upd = M.items.filter((m) => M.hub[m.id] && M.hub[m.id].status === 'update').length;
   const totalSize = M.items.reduce((a, b) => a + b.size, 0);
   const oversized = M.items.filter((m) => m.size > 512 * 1024 * 1024).length;
   el.innerHTML = `<span class="chip"><i></i>${all} Mods</span><span class="chip ok"><i></i>${on} aktiv</span>${all - on ? `<span class="chip mute"><i></i>${all - on} deaktiviert</span>` : ''}
-    ${err ? `<span class="chip bad"><i></i>${err} mit Fehlern</span>` : ''}${warn ? `<span class="chip warn"><i></i>${warn} mit Warnungen</span>` : ''}${upd ? `<span class="chip warn"><i></i>${upd} Update${upd > 1 ? 's' : ''}</span>` : ''}
+    ${err ? `<span class="chip bad"><i></i>${err} mit Fehlern</span>` : ''}${warn ? `<span class="chip warn"><i></i>${warn} mit Warnungen</span>` : ''}
     <span class="chip ${totalSize > 20 * 1024 * 1024 * 1024 || oversized ? 'warn' : ''}" title="${oversized} Datei(en) größer als 512 MB">${fmtSize(totalSize)} Mods gesamt${oversized ? ` · ${oversized} sehr groß` : ''}</span>`;
 }
 
@@ -889,47 +842,6 @@ function drawConflicts() {
       if (m) modDetails(m.file);
     };
   });
-}
-
-function updateHubUI() {
-  const el = document.getElementById('m-hub');
-  if (!el) return;
-  if (!M.hubRun) {
-    el.innerHTML = '';
-    return;
-  }
-  const pct = M.hubRun.total ? Math.round((M.hubRun.done / M.hubRun.total) * 100) : 0;
-  el.innerHTML = `<div class="card" style="margin-bottom:16px;padding:14px 18px"><div style="display:flex;justify-content:space-between;margin-bottom:8px"><b>ModHub-Abgleich läuft …</b><span class="chip">${M.hubRun.done} / ${M.hubRun.total}</span></div><div class="progress"><i style="width:${pct}%"></i></div></div>`;
-}
-
-async function runHub() {
-  if (M.hubRun) return;
-  const todo = M.items.filter((m) => m.title && m.title !== m.id);
-  if (!todo.length) return toast('Keine Mods mit Titel zum Abgleichen.', true);
-  M.hubRun = { done: 0, total: todo.length };
-  updateHubUI();
-  let i = 0;
-  const worker = async () => {
-    while (i < todo.length) {
-      const m = todo[i++];
-      try {
-        M.hub[m.id] = await api.mods.modhub({ title: m.title, version: m.version });
-      } catch {
-        M.hub[m.id] = { status: 'unknown', note: 'Fehler beim Abruf' };
-      }
-      M.hubRun.done++;
-      if (M.hubRun.done % 4 === 0) updateHubUI();
-    }
-  };
-  await Promise.all([worker(), worker(), worker()]);
-  M.hubRun = null;
-  updateHubUI();
-  drawSummary();
-  drawGrid();
-  const upd = Object.values(M.hub).filter((h) => h.status === 'update').length;
-  const unk = Object.values(M.hub).filter((h) => h.status === 'unknown').length;
-  if (unk === todo.length) toast('ModHub konnte nicht ausgewertet werden (Seitenformat/Verbindung). Der Abgleich ist experimentell.', true);
-  else toast(upd ? `${upd} Mod${upd > 1 ? 's' : ''} mit verfügbarem Update.` : 'Keine Updates im ModHub gefunden.');
 }
 
 async function loadMods() {
@@ -1063,21 +975,17 @@ pages.mods = {
       head(
         'Mods & Assets',
         'Alle Mods mit Version, Modder, Icon und Fehlern auf einen Blick.',
-        `<button class="btn" id="m-conf">${I.shield}Konflikte prüfen</button><button class="btn" id="m-hubbtn">${I.cloud}ModHub prüfen</button><button class="btn" id="m-open">${I.folder}Ordner</button><button class="btn" id="m-ref">${I.refresh}</button>`
+        `<button class="btn" id="m-conf">${I.shield}Konflikte prüfen</button><button class="btn" id="m-open">${I.folder}Ordner</button><button class="btn" id="m-ref">${I.refresh}</button>`
       ) +
       `<div class="banner" id="m-banner"></div>
        <div class="card" style="margin-bottom:16px"><h2>P2P Mod- &amp; Profil-Sync</h2><p class="note" style="margin:4px 0 12px">ZIP-Mods abgleichen oder das aktive Profil mit aktivem Mod-Set und zugeordnetem Savegame direkt übertragen. WebRTC wird über PeerJS vermittelt.</p><div class="toolbar"><button class="btn primary" id="sync-host">Host Sync Session</button><input class="input mono" id="sync-code" placeholder="Raumcode"><button class="btn" id="sync-join">Join Sync Session</button><button class="btn" id="sync-profile">Profil senden</button><span id="sync-status" class="note" style="margin:0"></span></div><div class="progress"><i id="sync-progress" style="width:0%"></i></div><div id="sync-compare"></div></div>
-       <div class="card" style="margin-bottom:16px"><div class="tabs"><button data-mh-pane="browser" class="on">ModHub Browser</button><button data-mh-pane="downloads">Downloads</button></div>
-        <div id="mh-browser"><p class="note">Mods aus dem offiziellen GIANTS ModHub suchen. Downloads laufen mit maximal zwei gleichzeitigen Übertragungen und werden vor dem Ablegen geprüft.</p><div class="toolbar"><input class="input" id="mh-search" placeholder="ModHub durchsuchen …" value="${esc(modHubQuery)}"><select class="input" id="mh-category"><option value="latest">Neueste</option><option value="popular">Beliebteste</option><option value="maps">Maps</option><option value="tractors">Traktoren</option><option value="implements">Geräte</option><option value="gameplay">Gameplay</option></select><button class="btn primary" id="mh-go">Suchen</button></div><div id="mh-results"><div class="card"><span class="spin"></span></div></div></div>
-        <div id="mh-downloads" hidden><div class="status-row"><div class="grow"><h2>Download-Manager</h2><small>Wartende, aktive und fertige Downloads.</small></div><button class="btn" id="mh-clear">Fertige ausblenden</button></div><div id="mh-download-list"></div></div>
-       </div><div id="m-hub"></div><div id="m-conflicts"></div>
        <div class="chips" id="m-chips"></div>
        <div class="toolbar">
          <input class="input" id="m-search" placeholder="Mods durchsuchen …" value="${esc(M.q)}">
          <select class="input" id="m-type"><option value="all">Alle Typen</option><option value="maps">Maps</option><option value="tractors">Traktoren</option><option value="implements">Anbaugeräte</option><option value="other">Sonstige</option></select>
          <select class="input" id="m-filter">
            <option value="all">Alle</option><option value="on">Aktiv</option><option value="off">Deaktiviert</option>
-           <option value="err">Mit Fehlern</option><option value="warn">Mit Warnungen</option><option value="update">Update verfügbar</option><option value="conflict">Mit Konflikten</option></select>
+           <option value="err">Mit Fehlern</option><option value="warn">Mit Warnungen</option><option value="conflict">Mit Konflikten</option></select>
          <select class="input" id="m-sort">
            <option value="name">Sortiert nach Name</option><option value="author">nach Modder</option><option value="errors">Meiste Fehler zuerst</option><option value="size">nach Größe</option><option value="date">nach Datum</option></select>
          <span class="grow"></span><span class="note" style="margin:0">Tipp: .zip-Dateien einfach ins Fenster ziehen</span>
@@ -1097,16 +1005,6 @@ pages.mods = {
     };
     document.getElementById('m-ref').onclick = () => loadMods();
     setupP2PSync();
-    document.querySelectorAll('[data-mh-pane]').forEach((b) => b.onclick = () => setModHubPane(b.dataset.mhPane));
-    document.getElementById('mh-category').value = modHubCategory;
-    document.getElementById('mh-search').oninput = (e) => { modHubQuery = e.target.value; };
-    document.getElementById('mh-search').onkeydown = (e) => { if (e.key === 'Enter') { modHubQuery = e.target.value.trim(); searchModHub(); } };
-    document.getElementById('mh-go').onclick = () => { modHubQuery = document.getElementById('mh-search').value.trim(); modHubCategory = document.getElementById('mh-category').value; searchModHub(); };
-    document.getElementById('mh-category').onchange = (e) => { modHubCategory = e.target.value; searchModHub(); };
-    document.getElementById('mh-clear').onclick = () => { for (const [id, j] of modHubDownloads) if (['completed','cancelled','error'].includes(j.state)) modHubDownloads.delete(id); renderModHubDownloads(); };
-    setModHubPane(modHubPane);
-    if (!modHubItems.length) searchModHub(); else renderModHubCards();
-    document.getElementById('m-hubbtn').onclick = () => runHub();
     document.getElementById('m-conf').onclick = async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -1120,7 +1018,6 @@ pages.mods = {
       drawGrid();
     };
     drawBanner();
-    updateHubUI();
     drawConflicts();
     await loadMods();
   }
@@ -1765,6 +1662,35 @@ pages.settings = {
   }
 };
 
+let reportMediaSelection = null;
+pages.reports = {
+  title: 'Fehler melden', icon: I.shield,
+  async render() {
+    view.innerHTML = head('Fehler melden', 'Hilf dabei, Agri Nexus zu verbessern. Der Bericht wird auf deinem Gerät vorbereitet.') +
+      `<div class="stack"><div class="card"><h2>Was ist passiert?</h2><div class="field"><label for="report-description">Beschreibung <span class="chip warn">Pflichtfeld</span></label><textarea class="input" id="report-description" rows="7" maxlength="5000" placeholder="Was hast du gemacht, was ist passiert und was hättest du erwartet?"></textarea><small>Mindestens 10 Zeichen. Bitte keine Passwörter oder persönlichen Daten in den Text schreiben.</small></div><div class="field"><label>Screenshot oder Video <span class="chip warn">Pflichtfeld</span></label><div class="toolbar"><button class="btn" id="report-media-pick">${I.image || I.folder}Datei auswählen</button><span id="report-media-name" class="note">Noch keine Datei ausgewählt</span></div><small>PNG, JPG, WEBP, MP4, WEBM oder MOV · maximal 25 MB.</small></div><div class="field"><label>App-Protokoll <span class="chip ok">Wird automatisch hinzugefügt</span></label><p class="note">Agri Nexus fügt die aufgezeichneten App-Fehler und technischen Angaben in die ZIP-Datei ein. Benutzerordner und erkannte Zugangsdaten werden dabei entfernt.</p></div><label class="setting"><span>Ich prüfe den Bericht selbst und hänge die ZIP-Datei im geöffneten GitHub-Formular an.</span><input type="checkbox" id="report-consent"></label><div class="toolbar"><button class="btn primary" id="report-create" disabled>Bericht erstellen &amp; GitHub öffnen</button></div><div class="note" id="report-result"></div><p class="note">Es gibt keinen eigenen Upload-Server: Die App speichert die ZIP-Datei lokal und öffnet danach GitHub. Erst wenn du die Datei dort anhängst und auf „Submit“ klickst, wird sie an das Projekt gesendet.</p></div></div>`;
+    const button = document.getElementById('report-create'), desc = document.getElementById('report-description'), consent = document.getElementById('report-consent');
+    const update = () => { button.disabled = desc.value.trim().length < 10 || !reportMediaSelection || !consent.checked; };
+    desc.oninput = update; consent.onchange = update;
+    document.getElementById('report-media-pick').onclick = async () => {
+      const selected = await api.reports.pickMedia();
+      if (selected.canceled) return;
+      if (!selected.ok) return toast(selected.error, true);
+      reportMediaSelection = selected;
+      document.getElementById('report-media-name').textContent = `${selected.name} · ${fmtSize(selected.size)} · ${selected.type === 'video' ? 'Video' : 'Bild'}`;
+      update();
+    };
+    button.onclick = async () => {
+      button.disabled = true; button.textContent = 'Bericht wird vorbereitet …';
+      const result = await api.reports.create(desc.value.trim(), reportMediaSelection?.token, consent.checked);
+      button.textContent = 'Bericht erstellen & GitHub öffnen';
+      if (!result.ok) { button.disabled = false; if (!result.canceled) toast(result.error, true); return; }
+      reportMediaSelection = null; document.getElementById('report-media-name').textContent = 'Noch keine Datei ausgewählt';
+      document.getElementById('report-result').innerHTML = `ZIP gespeichert: <span class="mono">${esc(result.file)}</span>. ${result.openError ? `GitHub konnte nicht automatisch geöffnet werden: ${esc(result.openError)} · ` : ''}<a data-ext="${esc(result.issueUrl)}">GitHub-Formular öffnen</a> und die ZIP dort anhängen.`;
+      update(); toast('Fehlerbericht wurde erstellt.');
+    };
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Über uns
 // ---------------------------------------------------------------------------
@@ -1795,7 +1721,7 @@ pages.about = {
     const link = (u) => `<a data-ext="https://${u}">${u}</a>`;
     view.innerHTML = `<div class="card about">
       <div class="about-head"><img src="../assets/icon.png" alt="">
-        <div><h2>Agri Nexus v1.0.6-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
+        <div><h2>Agri Nexus v1.0.8-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
       <hr>
       <section><h3>Projekt &amp; Community</h3>
         <ul>
@@ -2153,7 +2079,7 @@ const NAV = [
   ['Community', ['rp', 'partners']],
   ['Werkzeuge', ['companion', 'log', 'calc', 'status']],
   ['Medien', ['screenshots']],
-  ['System', ['settings', 'about']]
+  ['System', ['settings', 'reports', 'about']]
 ];
 
 function buildNav() {
@@ -2162,7 +2088,7 @@ function buildNav() {
       ([label, keys]) =>
         (label ? `<div class="nav-label">${label}</div>` : '') +
         keys.map((k) => `<button class="nav-item" data-page="${k}">${pages[k].icon}<span>${pages[k].title}</span></button>`).join('')
-    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.6-beta · MIT</div>';
+    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.8-beta · MIT</div>';
   nav.querySelectorAll('[data-page]').forEach((b) => (b.onclick = () => go(b.dataset.page)));
 }
 

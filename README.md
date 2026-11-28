@@ -36,7 +36,8 @@
 ### 📦 Mods & Assets
 - **Mod Shelf:** Overview showing icon, name, version, author, and error status per mod (mod folder path is read directly from `gameSettings.xml`).
 - **P2P Mod Sync:** Sync private `.zip` mods directly via room code with SHA-256 verification and progress tracking (individual mods or all missing mods at once).
-- **Analysis & Management:** Conflict checker (script overlaps & duplicates), storage overview with warnings for oversized files, ModHub version check *(experimental)*, drag-and-drop installer for `.zip` mods, and 1-click deactivation via `.bak`.
+- **Analysis & Management:** Conflict checker (script overlaps & duplicates), storage overview with warnings for oversized files, drag-and-drop installer for `.zip` mods, and 1-click deactivation via `.bak`.
+- **Bug reports:** Build a local report ZIP with description, app log and a required screenshot/video, then open the GitHub issue form for manual submission.
 
 ### 💾 Saves, Backups & Tools
 - **Saves & Backups:** Manual and automatic savegame backups with timestamps, 1-click restore (with safety copy), plus a **Savegame Editor** for numeric XML values with full pre-edit backups and XML structure diagnostics.

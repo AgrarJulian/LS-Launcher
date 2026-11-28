@@ -70,6 +70,18 @@ function str(v, max = 500) {
   return typeof v === 'string' ? v.slice(0, max) : '';
 }
 
+function appLogFile() { return path.join(app.getPath('userData'), 'logs', 'agri-nexus.log'); }
+function appendAppLog(level, message) {
+  try {
+    const file = appLogFile(); fs.mkdirSync(path.dirname(file), { recursive: true });
+    let current = '';
+    try { if (fs.statSync(file).size > 6 * 1024 * 1024) current = fs.readFileSync(file, 'utf8').slice(-5 * 1024 * 1024); } catch {}
+    const clean = String(message || '').replace(/[\r\n\t]+/g, ' ').slice(0, 6000);
+    fs.appendFileSync(file, current + JSON.stringify({ at: new Date().toISOString(), level: str(level, 24) || 'info', message: clean }) + '\n', 'utf8');
+  } catch { /* logging must never prevent the launcher from starting */ }
+}
+process.on('uncaughtExceptionMonitor', (error) => appendAppLog('uncaught', error && (error.stack || error.message) || error));
+
 function sanitizeProfile(p) {
   const d = defaultProfile();
   const mode = ['keep', 'default', 'custom'].includes(p && p.modFolderMode) ? p.modFolderMode : d.modFolderMode;
@@ -563,121 +575,6 @@ ipcMain.handle('mods:conflicts', async () => {
   return { ok: true, scanned: enabled.length, scripts, conflicts: conflicts.slice(0, 200), duplicates };
 });
 
-// --- ModHub -------------------------------------------------------------------------
-
-const hubCache = new Map();
-ipcMain.handle('modhub:check', async (_e, q) => {
-  const title = str(q && q.title, 200);
-  const version = str(q && q.version, 40);
-  const key = title + '|' + version;
-  if (hubCache.has(key)) return hubCache.get(key);
-  const r = await netlib.modhubLookup({ title, version });
-  if (r.status !== 'unknown') hubCache.set(key, r);
-  return r;
-});
-
-// Official ModHub download queue: at most two active transfers. Every archive is
-// checked for modDesc.xml before it is copied into the selected profile's folder.
-const hubDownloads = new Map();
-const hubDownloadQueue = [];
-let hubActiveDownloads = 0;
-function publishHubDownload(job, extra = {}) {
-  if (win && !win.isDestroyed()) win.webContents.send('modhub:download-progress', { id: job.id, title: job.title, state: job.state, received: job.received || 0, total: job.total || 0, speed: job.speed || 0, eta: job.eta || 0, error: job.error || '', ...extra });
-}
-function pumpHubDownloads() {
-  while (hubActiveDownloads < 2 && hubDownloadQueue.length) {
-    const job = hubDownloadQueue.shift();
-    if (job.state !== 'queued') continue;
-    hubActiveDownloads++;
-    runHubDownload(job).finally(() => { hubActiveDownloads--; pumpHubDownloads(); });
-  }
-}
-function downloadOfficialFile(url, job, destination) {
-  return new Promise((resolve, reject) => {
-    let parsed; try { parsed = new URL(url); } catch { return reject(new Error('Ungültiger Download-Link.')); }
-    if (parsed.protocol !== 'https:' || !/(^|\.)farming-simulator\.com$|(^|\.)giants-software\.com$/i.test(parsed.hostname)) return reject(new Error('Download-Link liegt nicht auf einer offiziellen GIANTS-Domain.'));
-    const req = https.get(parsed, { headers: { 'User-Agent': 'Agri-Nexus/1.0', Accept: 'application/zip,*/*' }, timeout: 30000 }, (res) => {
-      if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location) {
-        res.resume(); return downloadOfficialFile(new URL(res.headers.location, parsed).toString(), job, destination).then(resolve, reject);
-      }
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`Download fehlgeschlagen (HTTP ${res.statusCode}).`)); }
-      const type = String(res.headers['content-type'] || '');
-      const length = Number(res.headers['content-length']) || 0;
-      job.total = length; job.received = 0; job.state = 'downloading'; job.stream = res;
-      const out = fs.createWriteStream(destination); job.output = out;
-      let since = Date.now(), bytes = 0;
-      res.on('data', (chunk) => {
-        job.received += chunk.length; bytes += chunk.length;
-        const now = Date.now(); if (now - since >= 500) { job.speed = bytes / ((now - since) / 1000); job.eta = job.speed && length ? Math.max(0, (length - job.received) / job.speed) : 0; bytes = 0; since = now; publishHubDownload(job); }
-      });
-      res.pipe(out);
-      out.on('finish', () => { out.close(); if (type.includes('text/html') && job.received < 512 * 1024) return reject(new Error('GIANTS lieferte eine HTML-Seite statt einer ZIP-Datei.')); resolve(); });
-      out.on('error', reject); res.on('error', reject);
-    });
-    job.request = req;
-    req.on('timeout', () => req.destroy(new Error('Download-Zeitüberschreitung.')));
-    req.on('error', reject);
-  });
-}
-async function runHubDownload(job) {
-  const temp = path.join(app.getPath('temp'), `agri-nexus-modhub-${job.id}.zip`);
-  job.temp = temp;
-  try {
-    const detail = await netlib.modhubDetails(job.modId);
-    if (!detail.downloadUrl) throw new Error('Auf der ModHub-Seite wurde kein direkter offizieller Download-Link gefunden.');
-    job.title = detail.title || job.title;
-    await downloadOfficialFile(detail.downloadUrl, job, temp);
-    if (job.cancelled) throw new Error('Download abgebrochen.');
-    const archive = new AdmZip(temp);
-    if (!archive.getEntry('modDesc.xml')) throw new Error('Die heruntergeladene ZIP enthält keine modDesc.xml und wird nicht installiert.');
-    const dir = job.modDirectory || resolveModsDir(loadConfig()).dir; fs.mkdirSync(dir, { recursive: true });
-    const safeTitle = String(job.title || `mod-${job.modId}`).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(0, 100) || `mod-${job.modId}`;
-    let destination = path.join(dir, `${safeTitle}.zip`);
-    if (fs.existsSync(destination)) {
-      let validExisting = false;
-      try { validExisting = !!new AdmZip(destination).getEntry('modDesc.xml'); } catch {}
-      if (validExisting) fs.copyFileSync(destination, destination + '.bak');
-      else destination = path.join(dir, `${safeTitle}-${job.modId}.zip`);
-    }
-    // Mods may live on another drive than the system temp directory on Windows.
-    fs.copyFileSync(temp, destination);
-    job.state = 'completed'; job.received = fs.statSync(destination).size; job.total = job.received; job.destination = destination;
-    publishHubDownload(job, { destination });
-  } catch (err) {
-    job.state = job.cancelled ? 'cancelled' : 'error'; job.error = err.message;
-    publishHubDownload(job);
-  } finally {
-    try { fs.rmSync(temp, { force: true }); } catch {}
-    job.request = null; job.stream = null; job.output = null;
-  }
-}
-ipcMain.handle('modhub:search', async (_e, q) => {
-  try { return { ok: true, ...await netlib.modhubSearch({ query: str(q?.query, 100), category: str(q?.category, 24) || 'latest' }) }; }
-  catch (err) { return { ok: false, error: err.message }; }
-});
-ipcMain.handle('modhub:details', async (_e, id) => {
-  try { return { ok: true, ...await netlib.modhubDetails(id) }; }
-  catch (err) { return { ok: false, error: err.message }; }
-});
-ipcMain.handle('modhub:download', async (_e, id) => {
-  if (!/^\d{1,12}$/.test(String(id))) return { ok: false, error: 'Ungültige ModHub-ID.' };
-  const job = { id: crypto.randomUUID(), modId: String(id), title: `Mod ${id}`, modDirectory: resolveModsDir(loadConfig()).dir, state: 'queued', received: 0, total: 0, speed: 0, eta: 0 };
-  hubDownloads.set(job.id, job); hubDownloadQueue.push(job); publishHubDownload(job); pumpHubDownloads();
-  return { ok: true, id: job.id };
-});
-ipcMain.handle('modhub:control', (_e, id, action) => {
-  const job = hubDownloads.get(String(id)); if (!job) return { ok: false, error: 'Download nicht gefunden.' };
-  if (action === 'cancel') {
-    job.cancelled = true;
-    if (job.state === 'queued' || job.state === 'paused') { job.state = 'cancelled'; publishHubDownload(job); }
-    else { job.state = 'cancelled'; job.request?.destroy(new Error('Download abgebrochen.')); job.output?.destroy(); job.stream?.destroy(); }
-    return { ok: true };
-  }
-  if (action === 'pause' && job.state === 'downloading') { job.state = 'paused'; job.stream?.pause(); job.output?.cork(); publishHubDownload(job); return { ok: true }; }
-  if (action === 'resume' && job.state === 'paused') { job.state = 'downloading'; job.output?.uncork(); job.stream?.resume(); publishHubDownload(job); return { ok: true }; }
-  return { ok: false, error: 'Aktion derzeit nicht verfügbar.' };
-});
-
 // ---------------------------------------------------------------------------
 // Log-Analyse
 // ---------------------------------------------------------------------------
@@ -905,6 +802,56 @@ ipcMain.handle('dialog:pick', async (_e, kind) => {
   if (kind === 'log') opts.filters = [{ name: 'Log-Datei', extensions: ['txt', 'log'] }];
   const res = await dialog.showOpenDialog(win, opts);
   return res.canceled ? '' : res.filePaths[0];
+});
+
+const reportMediaSelections = new Map();
+const REPORT_MEDIA_LIMIT = 25 * 1024 * 1024;
+ipcMain.handle('reports:log', (_e, message) => { appendAppLog('renderer', str(message, 6000)); return true; });
+ipcMain.handle('reports:pick-media', async () => {
+  const result = await dialog.showOpenDialog(win, { title: 'Screenshot oder Video zum Fehler auswählen', properties: ['openFile'], filters: [{ name: 'Screenshot oder Video', extensions: ['png','jpg','jpeg','webp','mp4','webm','mov'] }] });
+  if (result.canceled || !result.filePaths[0]) return { ok: false, canceled: true };
+  const file = result.filePaths[0];
+  try {
+    const st = fs.statSync(file), ext = path.extname(file).slice(1).toLowerCase();
+    if (!st.isFile() || st.size <= 0) return { ok: false, error: 'Die ausgewählte Datei ist leer oder ungültig.' };
+    if (st.size > REPORT_MEDIA_LIMIT) return { ok: false, error: 'Screenshot/Videos müssen für den GitHub-Bericht kleiner als 25 MB sein.' };
+    const token = crypto.randomBytes(20).toString('hex'); reportMediaSelections.set(token, file);
+    return { ok: true, token, name: path.basename(file), size: st.size, type: ['mp4','webm','mov'].includes(ext) ? 'video' : 'image' };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+ipcMain.handle('reports:create', async (_e, input) => {
+  const description = str(input?.description, 5000).trim(), token = str(input?.mediaToken, 80);
+  if (description.length < 10) return { ok: false, error: 'Bitte beschreibe den Fehler mit mindestens 10 Zeichen.' };
+  if (!input?.consent) return { ok: false, error: 'Bitte bestätige, dass du die ZIP selbst im GitHub-Formular anhängst.' };
+  const media = reportMediaSelections.get(token);
+  if (!media || !fs.existsSync(media)) return { ok: false, error: 'Bitte wähle einen Screenshot oder ein Video aus.' };
+  try {
+    const st = fs.statSync(media);
+    if (!st.isFile() || st.size > REPORT_MEDIA_LIMIT) return { ok: false, error: 'Die ausgewählte Datei ist ungültig oder größer als 25 MB.' };
+    const logPath = appLogFile(); let appLog = '';
+    try { appLog = fs.readFileSync(logPath).subarray(-5 * 1024 * 1024).toString('utf8'); } catch { appLog = 'Für diese Sitzung wurden noch keine App-Fehler protokolliert.'; }
+    const home = os.homedir();
+    if (home) appLog = appLog.replace(new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '<Benutzerordner>');
+    appLog = appLog.replace(/(password|passphrase|token|access[_ -]?key|secret)(\s*[:=]\s*)[^\s,;"']+/gi, '$1$2[ENTFERNT]')
+      .replace(/([?&](?:code|token|password)=)[^&\s]+/gi, '$1[ENTFERNT]')
+      .replace(/(https?:\/\/)[^/:\s]+:[^/@\s]+@/gi, '$1[ZUGANGSDATEN]@');
+    const zip = new AdmZip();
+    zip.addFile('beschreibung.txt', Buffer.from(description, 'utf8'));
+    zip.addFile('app-protokoll.txt', Buffer.from(appLog, 'utf8'));
+    zip.addLocalFile(media, '', 'screenshot-oder-video' + path.extname(media).toLowerCase());
+    zip.addFile('bericht-info.json', Buffer.from(JSON.stringify({ app: 'Agri Nexus', version: app.getVersion(), platform: process.platform, reportedAt: new Date().toISOString() }, null, 2), 'utf8'));
+    const suggested = `Agri-Nexus-Fehlerbericht-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
+    const save = await dialog.showSaveDialog(win, { title: 'Fehlerbericht speichern', defaultPath: path.join(app.getPath('documents'), suggested), filters: [{ name: 'ZIP-Bericht', extensions: ['zip'] }] });
+    if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+    await zip.writeZipPromise(save.filePath);
+    reportMediaSelections.delete(token);
+    const issue = new URL('https://github.com/AgrarJulian/LS-Launcher/issues/new');
+    issue.searchParams.set('title', 'Fehlerbericht: ' + description.replace(/\s+/g, ' ').slice(0, 90));
+    issue.searchParams.set('body', 'Bitte hänge die von Agri Nexus erstellte ZIP-Datei an. Sie enthält deine Beschreibung, das automatisch bereinigte App-Protokoll sowie den ausgewählten Screenshot oder Videoclip.\n\nErstellt mit Agri Nexus ' + app.getVersion() + '.');
+    let openError = '';
+    try { await shell.openExternal(issue.toString()); } catch (err) { openError = err.message; }
+    return { ok: true, file: save.filePath, issueUrl: issue.toString(), openError };
+  } catch (err) { return { ok: false, error: err.message }; }
 });
 
 ipcMain.handle('config:get', () => loadConfig());
@@ -1614,7 +1561,6 @@ ipcMain.handle('status:check', async () => {
     Promise.all([
       checkOfficial('GIANTS Software', 'https://www.giants-software.com/'),
       checkOfficial('Farming Simulator', 'https://www.farming-simulator.com/'),
-      checkOfficial('ModHub', 'https://www.farming-simulator.com/mods.php')
     ]),
     Promise.all(cfg.servers.map((s) => netlib.checkServer(s)))
   ]);
