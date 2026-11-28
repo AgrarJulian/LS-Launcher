@@ -576,6 +576,108 @@ ipcMain.handle('modhub:check', async (_e, q) => {
   return r;
 });
 
+// Official ModHub download queue: at most two active transfers. Every archive is
+// checked for modDesc.xml before it is copied into the selected profile's folder.
+const hubDownloads = new Map();
+const hubDownloadQueue = [];
+let hubActiveDownloads = 0;
+function publishHubDownload(job, extra = {}) {
+  if (win && !win.isDestroyed()) win.webContents.send('modhub:download-progress', { id: job.id, title: job.title, state: job.state, received: job.received || 0, total: job.total || 0, speed: job.speed || 0, eta: job.eta || 0, error: job.error || '', ...extra });
+}
+function pumpHubDownloads() {
+  while (hubActiveDownloads < 2 && hubDownloadQueue.length) {
+    const job = hubDownloadQueue.shift();
+    if (job.state !== 'queued') continue;
+    hubActiveDownloads++;
+    runHubDownload(job).finally(() => { hubActiveDownloads--; pumpHubDownloads(); });
+  }
+}
+function downloadOfficialFile(url, job, destination) {
+  return new Promise((resolve, reject) => {
+    let parsed; try { parsed = new URL(url); } catch { return reject(new Error('Ungültiger Download-Link.')); }
+    if (parsed.protocol !== 'https:' || !/(^|\.)farming-simulator\.com$|(^|\.)giants-software\.com$/i.test(parsed.hostname)) return reject(new Error('Download-Link liegt nicht auf einer offiziellen GIANTS-Domain.'));
+    const req = https.get(parsed, { headers: { 'User-Agent': 'Agri-Nexus/1.0', Accept: 'application/zip,*/*' }, timeout: 30000 }, (res) => {
+      if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location) {
+        res.resume(); return downloadOfficialFile(new URL(res.headers.location, parsed).toString(), job, destination).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`Download fehlgeschlagen (HTTP ${res.statusCode}).`)); }
+      const type = String(res.headers['content-type'] || '');
+      const length = Number(res.headers['content-length']) || 0;
+      job.total = length; job.received = 0; job.state = 'downloading'; job.stream = res;
+      const out = fs.createWriteStream(destination); job.output = out;
+      let since = Date.now(), bytes = 0;
+      res.on('data', (chunk) => {
+        job.received += chunk.length; bytes += chunk.length;
+        const now = Date.now(); if (now - since >= 500) { job.speed = bytes / ((now - since) / 1000); job.eta = job.speed && length ? Math.max(0, (length - job.received) / job.speed) : 0; bytes = 0; since = now; publishHubDownload(job); }
+      });
+      res.pipe(out);
+      out.on('finish', () => { out.close(); if (type.includes('text/html') && job.received < 512 * 1024) return reject(new Error('GIANTS lieferte eine HTML-Seite statt einer ZIP-Datei.')); resolve(); });
+      out.on('error', reject); res.on('error', reject);
+    });
+    job.request = req;
+    req.on('timeout', () => req.destroy(new Error('Download-Zeitüberschreitung.')));
+    req.on('error', reject);
+  });
+}
+async function runHubDownload(job) {
+  const temp = path.join(app.getPath('temp'), `agri-nexus-modhub-${job.id}.zip`);
+  job.temp = temp;
+  try {
+    const detail = await netlib.modhubDetails(job.modId);
+    if (!detail.downloadUrl) throw new Error('Auf der ModHub-Seite wurde kein direkter offizieller Download-Link gefunden.');
+    job.title = detail.title || job.title;
+    await downloadOfficialFile(detail.downloadUrl, job, temp);
+    if (job.cancelled) throw new Error('Download abgebrochen.');
+    const archive = new AdmZip(temp);
+    if (!archive.getEntry('modDesc.xml')) throw new Error('Die heruntergeladene ZIP enthält keine modDesc.xml und wird nicht installiert.');
+    const dir = job.modDirectory || resolveModsDir(loadConfig()).dir; fs.mkdirSync(dir, { recursive: true });
+    const safeTitle = String(job.title || `mod-${job.modId}`).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(0, 100) || `mod-${job.modId}`;
+    let destination = path.join(dir, `${safeTitle}.zip`);
+    if (fs.existsSync(destination)) {
+      let validExisting = false;
+      try { validExisting = !!new AdmZip(destination).getEntry('modDesc.xml'); } catch {}
+      if (validExisting) fs.copyFileSync(destination, destination + '.bak');
+      else destination = path.join(dir, `${safeTitle}-${job.modId}.zip`);
+    }
+    // Mods may live on another drive than the system temp directory on Windows.
+    fs.copyFileSync(temp, destination);
+    job.state = 'completed'; job.received = fs.statSync(destination).size; job.total = job.received; job.destination = destination;
+    publishHubDownload(job, { destination });
+  } catch (err) {
+    job.state = job.cancelled ? 'cancelled' : 'error'; job.error = err.message;
+    publishHubDownload(job);
+  } finally {
+    try { fs.rmSync(temp, { force: true }); } catch {}
+    job.request = null; job.stream = null; job.output = null;
+  }
+}
+ipcMain.handle('modhub:search', async (_e, q) => {
+  try { return { ok: true, ...await netlib.modhubSearch({ query: str(q?.query, 100), category: str(q?.category, 24) || 'latest' }) }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+ipcMain.handle('modhub:details', async (_e, id) => {
+  try { return { ok: true, ...await netlib.modhubDetails(id) }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+ipcMain.handle('modhub:download', async (_e, id) => {
+  if (!/^\d{1,12}$/.test(String(id))) return { ok: false, error: 'Ungültige ModHub-ID.' };
+  const job = { id: crypto.randomUUID(), modId: String(id), title: `Mod ${id}`, modDirectory: resolveModsDir(loadConfig()).dir, state: 'queued', received: 0, total: 0, speed: 0, eta: 0 };
+  hubDownloads.set(job.id, job); hubDownloadQueue.push(job); publishHubDownload(job); pumpHubDownloads();
+  return { ok: true, id: job.id };
+});
+ipcMain.handle('modhub:control', (_e, id, action) => {
+  const job = hubDownloads.get(String(id)); if (!job) return { ok: false, error: 'Download nicht gefunden.' };
+  if (action === 'cancel') {
+    job.cancelled = true;
+    if (job.state === 'queued' || job.state === 'paused') { job.state = 'cancelled'; publishHubDownload(job); }
+    else { job.state = 'cancelled'; job.request?.destroy(new Error('Download abgebrochen.')); job.output?.destroy(); job.stream?.destroy(); }
+    return { ok: true };
+  }
+  if (action === 'pause' && job.state === 'downloading') { job.state = 'paused'; job.stream?.pause(); job.output?.cork(); publishHubDownload(job); return { ok: true }; }
+  if (action === 'resume' && job.state === 'paused') { job.state = 'downloading'; job.output?.uncork(); job.stream?.resume(); publishHubDownload(job); return { ok: true }; }
+  return { ok: false, error: 'Aktion derzeit nicht verfügbar.' };
+});
+
 // ---------------------------------------------------------------------------
 // Log-Analyse
 // ---------------------------------------------------------------------------
@@ -814,6 +916,23 @@ ipcMain.handle('config:set', (_e, cfg) => {
   }
   catch (err) { return { ...saved, settingsError: err.message }; }
   return saved;
+});
+ipcMain.handle('hardware:info', async () => {
+  try {
+    const info = await app.getGPUInfo('complete');
+    const devices = Array.isArray(info?.gpuDevice) ? info.gpuDevice.map((g) => ({ name: g.deviceString || g.deviceId || 'Grafikgerät', vendor: g.vendorString || '', vramMB: Number(g.videoMemory) || 0, driver: g.driverVersion || '' })) : [];
+    return { ok: true, devices, architecture: os.arch(), platform: os.platform() };
+  } catch (err) { return { ok: false, devices: [], error: err.message }; }
+});
+ipcMain.handle('hardware:clear-shaders', () => {
+  const root = path.resolve(loadConfig().profilePath), target = path.resolve(root, 'shader_cache');
+  if (path.dirname(target) !== root || path.basename(target) !== 'shader_cache') return { ok: false, error: 'Ungültiger Shader-Cache-Pfad.' };
+  try {
+    if (!fs.existsSync(target)) return { ok: true, bytes: 0 };
+    if (fs.lstatSync(target).isSymbolicLink() || !fs.lstatSync(target).isDirectory()) return { ok: false, error: 'Shader-Cache ist kein normaler Ordner.' };
+    const bytes = dirSize(target); fs.rmSync(target, { recursive: true, force: true }); fs.mkdirSync(target, { recursive: true });
+    return { ok: true, bytes };
+  } catch (err) { return { ok: false, error: err.message }; }
 });
 ipcMain.handle('game:detect', () => detectGame());
 ipcMain.handle('app:info', () => ({ version: app.getVersion(), platform: process.platform, userData: app.getPath('userData') }));

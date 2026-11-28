@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('launcher', {
     set: (cfg) => invoke('config:set', cfg)
   },
   appInfo: () => invoke('app:info'),
+  hardware: { info: () => invoke('hardware:info'), clearShaders: () => invoke('hardware:clear-shaders') },
   updates: {
     state: () => invoke('updates:state'),
     download: () => invoke('updates:download'),
@@ -46,6 +47,11 @@ contextBridge.exposeInMainWorld('launcher', {
     install: (files, overwrite) => invoke('mods:install', files, overwrite),
     conflicts: () => invoke('mods:conflicts'),
     modhub: (q) => invoke('modhub:check', q),
+    modhubSearch: (q) => invoke('modhub:search', q),
+    modhubDetails: (id) => invoke('modhub:details', id),
+    modhubDownload: (id) => invoke('modhub:download', id),
+    modhubControl: (id, action) => invoke('modhub:control', id, action),
+    onModhubDownload: (callback) => { const handler = (_event, value) => callback(value); ipcRenderer.on('modhub:download-progress', handler); return () => ipcRenderer.removeListener('modhub:download-progress', handler); },
     exportManifest: () => invoke('mods:export-manifest'),
     performanceReport: () => invoke('mods:performance-report')
   },

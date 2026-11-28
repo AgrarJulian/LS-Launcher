@@ -99,7 +99,18 @@ async function main() {
     release = await api('POST', prefix, {
       tag_name: tag,
       name: `Agri Nexus ${version}`,
-      body: 'Windows NSIS installer and auto-update metadata.',
+      body: [
+        'Agri Nexus 1.0.6-beta',
+        '',
+        'Neu in dieser Version:',
+        '- ModHub-Browser mit Suche und Kategorien sowie Download-Warteschlange (maximal zwei parallele Downloads).',
+        '- Download-Fortschritt, Geschwindigkeit, Restzeit, Pause und Abbrechen; ZIP-Prüfung vor Installation.',
+        '- Screenshot-Wasserzeichen mit Text oder eigenem Logo und Export als neue Datei.',
+        '- Rechner für Saatgut, Dünger, Kalk und Kauf-vs.-Lohnunternehmer.',
+        '- GPU-Informationen und gezieltes Leeren des Shader-Caches.',
+        '',
+        'Enthält den Windows-Installer und die Metadaten für die In-App-Aktualisierung.'
+      ].join('\n'),
       draft: false,
       prerelease: true
     });

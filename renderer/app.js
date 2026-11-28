@@ -606,6 +606,40 @@ pages.profiles = {
 // ---------------------------------------------------------------------------
 
 const M = { items: [], dir: '', source: '', file: '', filter: 'all', type: 'all', sort: 'name', q: '', limit: 80, conflicts: null, conflictMap: {}, hub: {}, hubRun: null, scroll: 0 };
+let modHubItems = [], modHubCategory = 'latest', modHubQuery = '', modHubDownloads = new Map(), modHubPane = 'browser';
+api.mods.onModhubDownload((job) => { modHubDownloads.set(job.id, job); if (page === 'mods') renderModHubDownloads(); });
+
+async function searchModHub() {
+  const box = document.getElementById('mh-results'); if (!box) return;
+  box.innerHTML = '<div class="card"><span class="spin"></span> ModHub wird durchsucht …</div>';
+  const result = await api.mods.modhubSearch({ query: modHubQuery, category: modHubCategory });
+  if (!result.ok) { box.innerHTML = `<div class="card">${emptyBox('ModHub nicht erreichbar', result.error || 'Bitte später erneut versuchen.')}</div>`; return; }
+  modHubItems = result.items || [];
+  renderModHubCards();
+}
+function renderModHubCards() {
+  const box = document.getElementById('mh-results'); if (!box) return;
+  if (!modHubItems.length) { box.innerHTML = `<div class="card">${emptyBox('Keine Mods gefunden', 'Suchbegriff oder Kategorie ändern.')}</div>`; return; }
+  const installed = new Set((M.items || []).map((m) => String(m.title || '').toLocaleLowerCase()));
+  box.innerHTML = `<div class="shot-grid">${modHubItems.map((m) => {
+    const exists = installed.has(String(m.title).toLocaleLowerCase());
+    return `<article class="card shot modhub-card">${m.image ? `<img src="${esc(m.image)}" loading="lazy" alt="${esc(m.title)}">` : ''}<b>${esc(m.title)}</b><small>${m.author ? 'von ' + esc(m.author) : 'Offizieller ModHub'} · Mod-ID ${esc(m.id)}</small><span class="chip ${exists ? 'ok' : 'info'}"><i></i>${exists ? 'Bereits installiert' : 'Installieren'}</span><div class="pc-actions"><button class="btn sm" data-mh-detail="${esc(m.id)}">Details</button><button class="btn sm primary" data-mh-install="${esc(m.id)}" ${exists ? 'disabled' : ''}>${exists ? 'Installiert' : 'Herunterladen'}</button></div></article>`;
+  }).join('')}</div>`;
+  box.querySelectorAll('[data-mh-detail]').forEach((b) => b.onclick = async () => {
+    const item = modHubItems.find((x) => x.id === b.dataset.mhDetail), detail = await api.mods.modhubDetails(b.dataset.mhDetail);
+    if (!detail.ok) return toast(detail.error, true);
+    openModal(`<h2>${esc(item?.title || detail.title || 'ModHub-Mod')}</h2><p>${esc(item?.author || '')}</p><p>Version: ${esc(detail.version || 'auf der ModHub-Seite angegeben')} · Dateigröße: ${esc(detail.size || 'wird beim Download ermittelt')}</p><p class="note">Quelle: offizieller GIANTS ModHub. ZIP-Datei wird vor der Installation auf modDesc.xml geprüft.</p><div class="modal-actions"><button class="btn" data-close>Schließen</button><button class="btn primary" data-install>Herunterladen &amp; installieren</button></div>`, true).el.querySelector('[data-install]').onclick = async (e) => { const r = await api.mods.modhubDownload(item.id); if (r.ok) { toast('Download zur Warteschlange hinzugefügt.'); e.currentTarget.closest('.overlay')?.remove(); modHubPane = 'downloads'; setModHubPane('downloads'); } else toast(r.error, true); };
+  });
+  box.querySelectorAll('[data-mh-install]').forEach((b) => b.onclick = async () => { const r = await api.mods.modhubDownload(b.dataset.mhInstall); if (!r.ok) toast(r.error, true); else { toast('Download zur Warteschlange hinzugefügt.'); modHubPane = 'downloads'; setModHubPane('downloads'); } });
+}
+function setModHubPane(pane) { modHubPane = pane; document.querySelectorAll('[data-mh-pane]').forEach((b) => b.classList.toggle('on', b.dataset.mhPane === pane)); const browser = document.getElementById('mh-browser'), downloads = document.getElementById('mh-downloads'); if (browser) browser.hidden = pane !== 'browser'; if (downloads) downloads.hidden = pane !== 'downloads'; if (pane === 'downloads') renderModHubDownloads(); }
+function renderModHubDownloads() {
+  const box = document.getElementById('mh-download-list'); if (!box) return;
+  const jobs = Array.from(modHubDownloads.values()).reverse();
+  if (!jobs.length) { box.innerHTML = emptyBox('Noch keine Downloads', 'Starte einen Download im ModHub Browser.'); return; }
+  box.innerHTML = jobs.map((j) => { const pct = j.total ? Math.min(100, Math.floor(j.received / j.total * 100)) : 0; const state = ({ queued: 'Warteschlange', downloading: 'Lädt …', paused: 'Pausiert', completed: 'Installiert', cancelled: 'Abgebrochen', error: 'Fehler' })[j.state] || j.state; return `<div class="card" style="margin-bottom:10px"><div class="status-row"><b class="grow">${esc(j.title)}</b><span class="chip ${j.state === 'completed' ? 'ok' : j.state === 'error' ? 'bad' : 'info'}">${esc(state)}</span></div><div class="progress"><i style="width:${pct}%"></i></div><small>${fmtSize(j.received)} / ${j.total ? fmtSize(j.total) : '–'} · ${j.speed ? fmtSize(j.speed) + '/s' : '–'} · ${j.eta ? 'ETA ' + fmtNum(j.eta, 0) + ' s' : ''}${j.error ? ' · ' + esc(j.error) : ''}</small><div class="pc-actions">${j.state === 'downloading' ? `<button class="btn sm" data-mh-control="pause" data-mh-id="${j.id}">Pausieren</button>` : j.state === 'paused' ? `<button class="btn sm" data-mh-control="resume" data-mh-id="${j.id}">Fortsetzen</button>` : ''}${['queued','downloading','paused'].includes(j.state) ? `<button class="btn sm danger" data-mh-control="cancel" data-mh-id="${j.id}">Abbrechen</button>` : ''}</div></div>`; }).join('');
+  box.querySelectorAll('[data-mh-control]').forEach((b) => b.onclick = async () => { const r = await api.mods.modhubControl(b.dataset.mhId, b.dataset.mhControl); if (!r.ok) toast(r.error, true); });
+}
 
 function modType(m) {
   const explicit = String(m.category || '').toLowerCase();
@@ -1033,7 +1067,10 @@ pages.mods = {
       ) +
       `<div class="banner" id="m-banner"></div>
        <div class="card" style="margin-bottom:16px"><h2>P2P Mod- &amp; Profil-Sync</h2><p class="note" style="margin:4px 0 12px">ZIP-Mods abgleichen oder das aktive Profil mit aktivem Mod-Set und zugeordnetem Savegame direkt übertragen. WebRTC wird über PeerJS vermittelt.</p><div class="toolbar"><button class="btn primary" id="sync-host">Host Sync Session</button><input class="input mono" id="sync-code" placeholder="Raumcode"><button class="btn" id="sync-join">Join Sync Session</button><button class="btn" id="sync-profile">Profil senden</button><span id="sync-status" class="note" style="margin:0"></span></div><div class="progress"><i id="sync-progress" style="width:0%"></i></div><div id="sync-compare"></div></div>
-       <div id="m-hub"></div><div id="m-conflicts"></div>
+       <div class="card" style="margin-bottom:16px"><div class="tabs"><button data-mh-pane="browser" class="on">ModHub Browser</button><button data-mh-pane="downloads">Downloads</button></div>
+        <div id="mh-browser"><p class="note">Mods aus dem offiziellen GIANTS ModHub suchen. Downloads laufen mit maximal zwei gleichzeitigen Übertragungen und werden vor dem Ablegen geprüft.</p><div class="toolbar"><input class="input" id="mh-search" placeholder="ModHub durchsuchen …" value="${esc(modHubQuery)}"><select class="input" id="mh-category"><option value="latest">Neueste</option><option value="popular">Beliebteste</option><option value="maps">Maps</option><option value="tractors">Traktoren</option><option value="implements">Geräte</option><option value="gameplay">Gameplay</option></select><button class="btn primary" id="mh-go">Suchen</button></div><div id="mh-results"><div class="card"><span class="spin"></span></div></div></div>
+        <div id="mh-downloads" hidden><div class="status-row"><div class="grow"><h2>Download-Manager</h2><small>Wartende, aktive und fertige Downloads.</small></div><button class="btn" id="mh-clear">Fertige ausblenden</button></div><div id="mh-download-list"></div></div>
+       </div><div id="m-hub"></div><div id="m-conflicts"></div>
        <div class="chips" id="m-chips"></div>
        <div class="toolbar">
          <input class="input" id="m-search" placeholder="Mods durchsuchen …" value="${esc(M.q)}">
@@ -1060,6 +1097,15 @@ pages.mods = {
     };
     document.getElementById('m-ref').onclick = () => loadMods();
     setupP2PSync();
+    document.querySelectorAll('[data-mh-pane]').forEach((b) => b.onclick = () => setModHubPane(b.dataset.mhPane));
+    document.getElementById('mh-category').value = modHubCategory;
+    document.getElementById('mh-search').oninput = (e) => { modHubQuery = e.target.value; };
+    document.getElementById('mh-search').onkeydown = (e) => { if (e.key === 'Enter') { modHubQuery = e.target.value.trim(); searchModHub(); } };
+    document.getElementById('mh-go').onclick = () => { modHubQuery = document.getElementById('mh-search').value.trim(); modHubCategory = document.getElementById('mh-category').value; searchModHub(); };
+    document.getElementById('mh-category').onchange = (e) => { modHubCategory = e.target.value; searchModHub(); };
+    document.getElementById('mh-clear').onclick = () => { for (const [id, j] of modHubDownloads) if (['completed','cancelled','error'].includes(j.state)) modHubDownloads.delete(id); renderModHubDownloads(); };
+    setModHubPane(modHubPane);
+    if (!modHubItems.length) searchModHub(); else renderModHubCards();
     document.getElementById('m-hubbtn').onclick = () => runHub();
     document.getElementById('m-conf').onclick = async (e) => {
       const btn = e.currentTarget;
@@ -1356,6 +1402,8 @@ const CALC_DEFAULT = {
   tab: 'yield',
   yield: { crop: 'Weizen', area: 10, yph: 8500, price: 300, seed: 250, fert: 200, fuel: 120, rent: 0 },
   feed: { label: 'Futter', animals: 20, perDay: 100, stock: 50000, yph: 12000, days: 365, price: 0 },
+  farmInputs: { area: 20, seedRate: 180, seedPrice: 1.2, fertRate: 250, fertPrice: 0.8, limeRate: 200, limePrice: 0.25, palletKg: 1000 },
+  finance: { machinePrice: 250000, years: 8, maintenance: 12000, hiredPerHa: 250, variablePerHa: 40, area: 500, fieldPrice: 180000, annualFieldRent: 18000 },
   mix: { total: 10000, rows: [['Komponente 1', 25, 0], ['Komponente 2', 25, 0], ['Komponente 3', 25, 0], ['Komponente 4', 25, 0]] },
   work: { area: 20, width: 12, speed: 12, eff: 85, lph: 40, diesel: 1.2, wage: 0 }
 };
@@ -1363,7 +1411,7 @@ const CALC_DEFAULT = {
 let calc = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem('ls25calc') || 'null');
-    return saved ? { ...CALC_DEFAULT, ...saved } : JSON.parse(JSON.stringify(CALC_DEFAULT));
+    return saved ? { ...CALC_DEFAULT, ...saved, farmInputs: { ...CALC_DEFAULT.farmInputs, ...saved.farmInputs }, finance: { ...CALC_DEFAULT.finance, ...saved.finance } } : JSON.parse(JSON.stringify(CALC_DEFAULT));
   } catch {
     return JSON.parse(JSON.stringify(CALC_DEFAULT));
   }
@@ -1448,6 +1496,18 @@ const CALC_VIEWS = {
       result: `<div class="result-big"><small>Arbeitszeit</small><b>${fmtHours(hours)}</b></div>
         <dl class="res-list">${resRow('Flächenleistung', fmtNum(haph, 2) + ' ha/h')}${resRow('Dieselbedarf', fmtNum(diesel, 1) + ' L')}${resRow('Kosten gesamt', eur(cost))}${resRow('Kosten je ha', eur(c.area ? cost / c.area : 0))}</dl>`
     };
+  },
+  farmInputs() {
+    const c = calc.farmInputs, area = c.area;
+    const seed = area * c.seedRate, fert = area * c.fertRate, lime = area * c.limeRate;
+    const cost = seed / 1000 * c.seedPrice + fert / 1000 * c.fertPrice + lime / 1000 * c.limePrice;
+    return { inputs: `<div class="fgrid">${field('farmInputs','area','Fläche','ha')}${field('farmInputs','seedRate','Saatgutbedarf','kg/ha')}${field('farmInputs','seedPrice','Saatgutpreis','€/t')}${field('farmInputs','fertRate','Düngerbedarf','kg/ha')}${field('farmInputs','fertPrice','Düngerpreis','€/t')}${field('farmInputs','limeRate','Kalkbedarf','kg/ha')}${field('farmInputs','limePrice','Kalkpreis','€/t')}${field('farmInputs','palletKg','Palettengröße','kg')}</div><p class="note">Trage die Werte deiner Karte und Produkte ein. Ergebnis ist eine Planungshilfe; Verbrauch und Preise unterscheiden sich je nach Spiel-Einstellungen.</p>`, result: `<div class="result-big"><small>Geschätzte Gesamtkosten</small><b>${eur(cost)}</b></div><dl class="res-list">${resRow('Saatgut', `${fmtNum(seed)} kg · ${fmtNum(c.palletKg ? seed / c.palletKg : 0, 1)} Paletten`)}${resRow('Dünger', `${fmtNum(fert)} kg · ${fmtNum(c.palletKg ? fert / c.palletKg : 0, 1)} Paletten`)}${resRow('Kalk', `${fmtNum(lime)} kg · ${fmtNum(c.palletKg ? lime / c.palletKg : 0, 1)} Paletten`)}${resRow('Kosten je ha', eur(area ? cost / area : 0))}</dl>` };
+  },
+  finance() {
+    const c = calc.finance, annualOwned = (c.years ? c.machinePrice / c.years : 0) + c.maintenance + c.variablePerHa * c.area;
+    const annualHire = c.hiredPerHa * c.area, breakEven = c.hiredPerHa > c.variablePerHa ? (c.machinePrice / Math.max(1, c.years) + c.maintenance) / (c.hiredPerHa - c.variablePerHa) : Infinity;
+    const fieldPayback = c.annualFieldRent ? c.fieldPrice / c.annualFieldRent : Infinity;
+    return { inputs: `<div class="fgrid">${field('finance','machinePrice','Maschinen-Kaufpreis','€')}${field('finance','years','Nutzungsdauer','Jahre')}${field('finance','maintenance','Wartung pro Jahr','€/Jahr')}${field('finance','variablePerHa','Eigene variable Kosten','€/ha')}${field('finance','hiredPerHa','Lohnunternehmerpreis','€/ha')}${field('finance','area','Geplante Fläche','ha')}${field('finance','fieldPrice','Feld-Kaufpreis','€')}${field('finance','annualFieldRent','Jährliche Pacht','€/Jahr')}</div><p class="note">Vereinfachte Vergleichsrechnung ohne Zinsen, Restwert, Steuern und Auslastungsschwankungen. Werte an dein Spiel anpassen.</p>`, result: `<div class="result-big"><small>Maschinen-Kauf lohnt rechnerisch ab</small><b>${Number.isFinite(breakEven) ? fmtNum(breakEven, 1) + ' ha/Jahr' : '–'}</b></div><dl class="res-list">${resRow('Eigene Jahreskosten', eur(annualOwned))}${resRow('Lohnunternehmer-Kosten', eur(annualHire))}${resRow('Vergleich', annualOwned <= annualHire ? 'Kauf günstiger' : 'Lohnunternehmer günstiger')}${resRow('Feld-Kauf amortisiert nach', Number.isFinite(fieldPayback) ? fmtNum(fieldPayback, 1) + ' Jahren' : '–')}</dl>` };
   }
 };
 
@@ -1455,7 +1515,7 @@ pages.calc = {
   title: 'Rechner',
   icon: I.calc,
   async render() {
-    const tabs = [['yield', 'Ertrag &amp; Gewinn'], ['feed', 'Futter'], ['mix', 'Mischration'], ['work', 'Arbeitszeit']];
+    const tabs = [['yield', 'Ertrag &amp; Gewinn'], ['farmInputs', 'Saatgut, Dünger &amp; Kalk'], ['feed', 'Futter'], ['mix', 'Mischration'], ['work', 'Arbeitszeit'], ['finance', 'Kauf vs. Lohnunternehmer']];
     const draw = (keepFocus) => {
       const v = CALC_VIEWS[calc.tab]();
       const active = document.activeElement;
@@ -1735,7 +1795,7 @@ pages.about = {
     const link = (u) => `<a data-ext="https://${u}">${u}</a>`;
     view.innerHTML = `<div class="card about">
       <div class="about-head"><img src="../assets/icon.png" alt="">
-        <div><h2>Agri Nexus v1.0.5-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
+        <div><h2>Agri Nexus v1.0.6-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
       <hr>
       <section><h3>Projekt &amp; Community</h3>
         <ul>
@@ -1761,9 +1821,10 @@ pages.companion = {
     let slot = pages.companion.slot || profile.savegame || slots[0]?.slot || '';
     if (slot && !slots.some((s) => s.slot === slot)) slot = slots[0]?.slot || '';
     const editor = slot ? await api.saveTools.inspect(slot) : { ok: false, error: 'Kein Spielstand gefunden.', fields: [], issues: [] };
-    const [binding, graphics, bootRuns] = await Promise.all([api.profileSnapshots.info('inputBinding', profile.id), api.profileSnapshots.info('graphics', profile.id), api.performance.bootRuns()]);
+    const [binding, graphics, bootRuns, hardware] = await Promise.all([api.profileSnapshots.info('inputBinding', profile.id), api.profileSnapshots.info('graphics', profile.id), api.performance.bootRuns(), api.hardware.info()]);
     view.innerHTML = head('Live-Begleiter & Werkstatt', 'Second Screen, Savegame-Werkzeuge, Profil-Sicherungen und Mod-Analyse.') +
       `<div class="stack">
+        <div class="card"><h2>Hardware &amp; Shader-Cache</h2><p class="note">${hardware.ok && hardware.devices.length ? hardware.devices.map((g) => `${esc(g.name)}${g.vramMB ? ` · ${fmtNum(g.vramMB)} MB VRAM` : ''}${g.driver ? ` · Treiber ${esc(g.driver)}` : ''}`).join('<br>') : esc(hardware.error || 'Grafikgerät konnte nicht ausgelesen werden.')}</p><button class="btn" id="shader-clear">Shader-Cache leeren</button><small>Entfernt nur den neu erzeugbaren shader_cache-Ordner im Spielprofil.</small></div>
         <div class="card"><h2>Live-Begleiter · lokales WLAN</h2><p class="note">Zeigt Spielstand, Karte und Kontostand. Weitere Silos, Aufträge und Produktionen benötigen ein Telemetrie-Mod, das Daten an den eingeblendeten /api/telemetry-Endpunkt sendet.</p><div class="toolbar"><button class="btn primary" id="comp-start">${companionEnabled ? 'Link aktualisieren' : 'Companion starten'}</button><button class="btn" id="comp-stop" ${companionEnabled ? '' : 'disabled'}>Beenden</button></div>${companionLinks.map((u) => `<div class="path-row"><input class="input mono" readonly value="${esc(u)}"><button class="btn" data-comp-copy="${esc(u)}">Link kopieren</button></div><small>Telemetrie-POST: <span class="mono">${esc(u)}/api/telemetry</span></small>`).join('') || '<span class="note">Server ist aus.</span>'}</div>
         <div class="card"><h2>Dev-Makro-Deck</h2><p class="note">Bei aktivem Dev Mode kopieren die Tasten den Befehl in die Zwischenablage. Im Spiel Konsole öffnen und einfügen.</p><div class="toolbar">${[['1','gsPlayerFlightMode'],['2','gsMoneyAdd'],['3','gsTimeSet'],['4','gsToggleHUD']].map(([n,c]) => `<button class="btn" data-macro="${c}" ${profile.devMode ? '' : 'disabled'}>Alt+${n} · ${c}</button>`).join('')}</div><small>Dev Mode ${profile.devMode ? 'aktiv' : 'ausgeschaltet'} für ${esc(profile.name)}.</small></div>
         <div class="card"><h2>Savegame-Editor &amp; Diagnose</h2><p class="note">Vor Änderungen wird ein vollständiges ZIP-Backup erstellt. Nur numerische Felder in ausgewählten XML-Dateien; Spiel muss beendet sein.</p><div class="toolbar"><select class="input" id="save-slot">${slots.map((s) => `<option value="${esc(s.slot)}" ${s.slot === slot ? 'selected' : ''}>${esc(s.slot)} · ${esc(s.name)}${s.map ? ' · ' + esc(s.map) : ''}</option>`).join('')}</select><button class="btn" id="save-refresh">Neu einlesen</button></div>${editor.ok ? `<div class="form-row"><div class="field"><label>XML-Feld</label><select class="input" id="save-field">${editor.fields.map((f, i) => `<option value="${i}">${esc(f.file)} · &lt;${esc(f.tag)}&gt;${f.occurrence ? ` [${f.occurrence + 1}]` : ''} = ${esc(f.value)}</option>`).join('')}</select></div><div class="field"><label>Neuer Wert</label><input class="input" id="save-value" inputmode="decimal"></div></div><button class="btn primary" id="save-apply" ${editor.fields.length ? '' : 'disabled'}>Mit Vorher-Backup ändern</button>` : `<span class="note">${esc(editor.error || 'Keine editierbaren numerischen Felder gefunden.')}</span>`}<div class="tool-report">${editor.issues?.length ? `<b>Prüfhinweise</b>${editor.issues.map((x) => `<div class="status-row"><span>${esc(x.file)} · ${esc(x.issue)}</span></div>`).join('')}` : '<span class="chip ok">Keine XML-Strukturfehler gefunden</span>'}</div><p class="note">Cleanup meldet strukturelle Auffälligkeiten. Verwaiste Ballen und Helfer-Aufträge werden nicht automatisch gelöscht, weil es dafür keine sichere allgemeine Reparaturregel gibt.</p></div>
@@ -1784,6 +1845,7 @@ pages.companion = {
     document.getElementById('binding-apply').onclick = async () => { if (!(await confirmDialog('Controllerbelegung anwenden?', 'Die aktuelle inputBinding.xml wird vorher als .agri-nexus.bak gesichert.', 'Sichern & anwenden', true))) return; const r = await api.profileSnapshots.apply('inputBinding', profile.id); if (!r.ok) toast(r.error, true); else toast('Controllerbelegung angewendet.'); };
     document.getElementById('graphics-save').onclick = async () => { const name = prompt('Name für das Grafik-Preset (z. B. Ultra, FPS-Boost, Screenshot):'); if (!name) return; const r = await api.profileSnapshots.save('graphics', profile.id, name); if (!r.ok) toast(r.error, true); else { toast('Grafik-Preset gesichert.'); pages.companion.render(); } };
     document.getElementById('graphics-apply').onclick = async () => { const name = document.getElementById('graphics-preset').value; if (!(await confirmDialog('Grafik-Preset anwenden?', `„${name}“ wird eingespielt. Die aktuelle gameSettings.xml wird zuvor gesichert.`, 'Sichern & anwenden', true))) return; const r = await api.profileSnapshots.apply('graphics', profile.id, name); if (!r.ok) toast(r.error, true); else toast('Grafik-Preset angewendet.'); };
+    document.getElementById('shader-clear').onclick = async () => { if (!(await confirmDialog('Shader-Cache leeren?', 'Der Cache wird entfernt und vom Spiel bei Bedarf neu erstellt.', 'Cache leeren', true))) return; const r = await api.hardware.clearShaders(); if (!r.ok) toast(r.error, true); else toast(`Shader-Cache geleert · ${fmtSize(r.bytes)} freigegeben.`); };
     document.getElementById('modpack-export').onclick = async () => { const r = await api.mods.exportManifest(); if (r.ok) toast(`Manifest exportiert: ${r.count} Mods · ${r.file}`); else if (!r.canceled) toast(r.error, true); };
     document.getElementById('boot-refresh').onclick = () => pages.companion.render();
     document.getElementById('perf-scan').onclick = async (e) => { const b = e.currentTarget; b.disabled = true; b.textContent = 'Scanne …'; const r = await api.mods.performanceReport(); b.disabled = false; b.textContent = 'Mod-Bloat scannen'; if (!r.ok) return toast(r.error, true); document.getElementById('perf-report').innerHTML = `<b>${fmtSize(r.totalBytes)} gesamt · ${r.largeCount} Mod(s) über 512 MiB · ${r.assetCount} große Assets</b><h3>Größte Mods</h3>${r.mods.slice(0,10).map((m) => `<div class="status-row"><span class="grow">${esc(m.name)}${m.error ? ' · ' + esc(m.error) : ''}</span>${fmtSize(m.size)}</div>`).join('')}<h3>Große Assets</h3>${r.assets.slice(0,15).map((a) => `<div class="status-row"><span class="grow">${esc(a.mod)} · ${esc(a.file)}</span>${fmtSize(a.size)} · ${esc(a.note)}</div>`).join('') || '<p>Keine großen Dateien erkannt.</p>'}<p class="note">Log: ${r.log?.ok ? `${r.log.counts?.errors || 0} Fehler, ${r.log.counts?.warnings || 0} Warnungen` : esc(r.log?.error || 'nicht gefunden')}</p>`; };
@@ -1799,9 +1861,30 @@ pages.screenshots = {
     const slotFilter = pages.screenshots.slot || '';
     const items = (r.items || []).filter((x) => !slotFilter || x.tags?.savegame === slotFilter);
     view.innerHTML = head('Screenshot-Galerie', 'Bilder mit Hof-, Karten- und Spielstand-Kontext versehen und vergleichen.', `<button class="btn" id="ss-open">Ordner öffnen</button>`) +
+      `<div class="card" style="margin-bottom:14px"><h2>Wasserzeichen-Editor</h2><p class="note">Text oder eigenes Logo als neue Bilddatei exportieren. Das Original bleibt unverändert.</p><div class="toolbar"><select class="input" id="ss-wm-source"><option value="">Screenshot auswählen</option>${r.items.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')}</select><input class="input" id="ss-wm-text" maxlength="80" placeholder="Wasserzeichen-Text"><input class="input" type="file" id="ss-wm-logo" accept="image/png,image/jpeg,image/webp"><select class="input" id="ss-wm-position"><option value="bottom-right">Unten rechts</option><option value="bottom-left">Unten links</option><option value="top-right">Oben rechts</option><option value="top-left">Oben links</option></select><label class="note">Deckkraft <input type="range" id="ss-wm-opacity" min="10" max="100" value="80"></label><label class="note">Größe <input type="range" id="ss-wm-size" min="14" max="64" value="28"></label><button class="btn" id="ss-wm-preview">Vorschau</button><button class="btn primary" id="ss-wm-export">Als Kopie exportieren</button></div><canvas id="ss-wm-canvas" style="display:none;max-width:100%;max-height:360px;border-radius:10px"></canvas></div>` +
       `<div class="toolbar"><select class="input" id="ss-filter"><option value="">Alle Spielstände</option>${(saves.items || []).map((s) => `<option value="${esc(s.slot)}" ${slotFilter === s.slot ? 'selected' : ''}>${esc(s.slot)} · ${esc(s.name)}</option>`).join('')}</select><select class="input" id="ss-left"><option value="">Vorher-Bild wählen</option>${r.items.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')}</select><select class="input" id="ss-right"><option value="">Nachher-Bild wählen</option>${r.items.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')}</select><button class="btn" id="ss-compare">Vergleichen</button></div>
       <div class="note" style="margin:0 0 14px">${esc(r.dir)} · Kontext wird als Agri Nexus JSON-Begleitdatei neben dem Bild gespeichert.</div><div class="shot-grid">${items.length ? items.map((x) => `<article class="card shot"><img src="" loading="lazy" data-shot="${esc(x.name)}" alt="${esc(x.name)}"><b title="${esc(x.name)}">${esc(x.name)}</b><small>${fmtDate(x.mtime)}${x.tags ? ` · ${esc(x.tags.profile || '')} · ${esc(x.tags.map || '')} · ${esc(x.tags.savegame || '')}` : ''}</small><div class="pc-actions"><button class="btn sm" data-tagshot="${esc(x.name)}">Kontext übernehmen</button><button class="btn sm" data-copyshot="${esc(x.name)}">Kopieren</button><button class="btn sm" data-revealshot="${esc(x.name)}">Teilen / öffnen</button></div></article>`).join('') : emptyBox('Keine Screenshots gefunden', 'Der Ordner screenshots im FarmingSimulator2025-Profil ist leer.')}</div>`;
     document.getElementById('ss-open').onclick = () => api.gallery.open();
+    let watermarkBase = null;
+    const renderWatermark = async (exportFile = false) => {
+      const file = document.getElementById('ss-wm-source').value;
+      if (!file) return toast('Bitte zuerst einen Screenshot auswählen.', true);
+      const data = await api.gallery.image(file); if (!data) return toast('Bild konnte nicht geladen werden.', true);
+      const image = new Image(); image.onload = () => {
+        const canvas = document.getElementById('ss-wm-canvas'), ctx = canvas.getContext('2d');
+        canvas.width = image.naturalWidth; canvas.height = image.naturalHeight; ctx.drawImage(image, 0, 0);
+        const opacity = Number(document.getElementById('ss-wm-opacity').value) / 100, size = Number(document.getElementById('ss-wm-size').value), pos = document.getElementById('ss-wm-position').value, margin = Math.max(16, size);
+        ctx.globalAlpha = opacity; ctx.textBaseline = 'bottom'; ctx.font = `600 ${size}px system-ui, sans-serif`; ctx.fillStyle = '#fff'; ctx.shadowColor = '#000'; ctx.shadowBlur = Math.max(2, size / 5);
+        const text = document.getElementById('ss-wm-text').value.trim() || 'Agri Nexus';
+        let x = pos.endsWith('left') ? margin : canvas.width - margin, y = pos.startsWith('top') ? margin + size : canvas.height - margin;
+        ctx.textAlign = pos.endsWith('left') ? 'left' : 'right'; ctx.fillText(text, x, y);
+        const logoFile = document.getElementById('ss-wm-logo').files?.[0];
+        const finish = () => { ctx.globalAlpha = 1; canvas.style.display = 'block'; watermarkBase = canvas.toDataURL('image/png'); if (exportFile) { const a = document.createElement('a'); a.href = watermarkBase; a.download = file.replace(/\.[^.]+$/, '') + '-watermark.png'; a.click(); toast('Wasserzeichen-Kopie wurde exportiert.'); } };
+        if (logoFile) { const logo = new Image(); logo.onload = () => { const max = size * 3, scale = Math.min(max / logo.width, max / logo.height, 1), w = logo.width * scale, h = logo.height * scale; ctx.globalAlpha = opacity; ctx.drawImage(logo, pos.endsWith('left') ? margin : canvas.width - margin - w, pos.startsWith('top') ? margin : canvas.height - margin - h, w, h); finish(); }; logo.src = URL.createObjectURL(logoFile); } else finish();
+      }; image.src = data;
+    };
+    document.getElementById('ss-wm-preview').onclick = () => renderWatermark(false);
+    document.getElementById('ss-wm-export').onclick = () => renderWatermark(true);
     document.getElementById('ss-filter').onchange = (e) => { pages.screenshots.slot = e.target.value; pages.screenshots.render(); };
     document.getElementById('ss-compare').onclick = async () => {
       const left = document.getElementById('ss-left').value, right = document.getElementById('ss-right').value;
@@ -2079,7 +2162,7 @@ function buildNav() {
       ([label, keys]) =>
         (label ? `<div class="nav-label">${label}</div>` : '') +
         keys.map((k) => `<button class="nav-item" data-page="${k}">${pages[k].icon}<span>${pages[k].title}</span></button>`).join('')
-    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.5-beta · MIT</div>';
+    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.6-beta · MIT</div>';
   nav.querySelectorAll('[data-page]').forEach((b) => (b.onclick = () => go(b.dataset.page)));
 }
 
