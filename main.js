@@ -56,6 +56,7 @@ function defaults() {
     modsPath: '',
     language: 'de',
     theme: 'dark',
+    discordPresence: false,
     lowPerformanceMode: false,
     closeOnLaunch: false,
     autoBackup: false,
@@ -129,6 +130,7 @@ function sanitizeConfig(input) {
     modsPath: str(c.modsPath),
     language: ['de', 'en'].includes(c.language) ? c.language : 'de',
     theme: ['dark', 'light', 'system'].includes(c.theme) ? c.theme : 'dark',
+    discordPresence: c.discordPresence === true,
     lowPerformanceMode: c.lowPerformanceMode === true,
     closeOnLaunch: !!c.closeOnLaunch,
     autoBackup: !!c.autoBackup,
@@ -689,7 +691,7 @@ function startAutoUpdates() {
   autoUpdater.on('download-progress', (progress) => sendUpdateState('downloading', { version: updateState.version, percent: Math.max(0, Math.min(100, Math.round(progress.percent || 0))) }));
   autoUpdater.on('update-downloaded', (info) => {
     sendUpdateState('downloaded', { version: info.version });
-    setTimeout(() => autoUpdater.quitAndInstall(false, true), 1200);
+    // Installation is user-triggered from the in-app update controls.
   });
   autoUpdater.on('error', (error) => sendUpdateState('error', { message: String(error && error.message || error).slice(0, 300) }));
   const check = () => autoUpdater.checkForUpdates().catch((error) => sendUpdateState('error', { message: String(error && error.message || error).slice(0, 300) }));
@@ -857,6 +859,8 @@ ipcMain.handle('reports:create', async (_e, input) => {
 ipcMain.handle('config:get', () => loadConfig());
 ipcMain.handle('config:set', (_e, cfg) => {
   const saved = saveConfig(cfg);
+  if (saved.discordPresence) startDiscordRPC();
+  else stopDiscordRPC();
   try {
     if (saved.modsPath) { fs.mkdirSync(saved.modsPath, { recursive: true }); gameSettings.writeOverride(saved.profilePath, path.normalize(saved.modsPath)); }
     else if (fs.existsSync(gameSettings.settingsFile(saved.profilePath))) gameSettings.writeOverride(saved.profilePath, null);
@@ -965,8 +969,25 @@ function hashFile(file, key, onProgress) {
     });
   });
 }
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256'), stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
 ipcMain.handle('sync:profile', async () => {
-  const cfg = loadConfig(), profile = activeProfile(cfg), { dir } = resolveModsDir(cfg), zip = new AdmZip();
+  const cfg = loadConfig(), profile = activeProfile(cfg), { dir } = resolveModsDir(cfg);
+  let estimatedBytes = Buffer.byteLength(JSON.stringify(profile), 'utf8');
+  if (fs.existsSync(dir)) for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isFile() && /\.zip$/i.test(e.name)) { try { estimatedBytes += fs.statSync(full).size; } catch {} }
+    else if (e.isDirectory() && fs.existsSync(path.join(full, 'modDesc.xml'))) estimatedBytes += dirSize(full);
+  }
+  if (profile.savegame && /^savegame\d+$/.test(profile.savegame)) estimatedBytes += dirSize(path.join(cfg.profilePath, profile.savegame));
+  if (estimatedBytes > 2 * 1024 * 1024 * 1024) throw new Error('Das Profil mit Mods und Savegame überschreitet 2 GiB und kann nicht übertragen werden.');
+  const zip = new AdmZip();
   zip.addFile('profile.json', Buffer.from(JSON.stringify(profile), 'utf8'));
   if (fs.existsSync(dir)) for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     if (/\.bak$/i.test(e.name)) continue;
@@ -980,8 +1001,15 @@ ipcMain.handle('sync:profile', async () => {
     else profile.savegame = '';
   }
   const token = crypto.randomBytes(16).toString('hex'), file = path.join(app.getPath('temp'), `agri-nexus-profile-${token}.zip`);
-  await zip.writeZipPromise(file); const size = fs.statSync(file).size; profilePackages.set(token, { file, size });
-  return { token, name: 'AgriNexusProfile.zip', size };
+  await zip.writeZipPromise(file); const size = fs.statSync(file).size;
+  if (size > 2 * 1024 * 1024 * 1024) { try { fs.rmSync(file, { force: true }); } catch {} throw new Error('Das vollständige Profilpaket ist größer als 2 GiB und kann nicht übertragen werden.'); }
+  const sha256 = await sha256File(file); profilePackages.set(token, { file, size });
+  return { token, name: 'AgriNexusProfile.zip', size, sha256 };
+});
+ipcMain.handle('sync:cancel-profile', (_e, token) => {
+  const pkg = profilePackages.get(String(token)); if (!pkg) return false;
+  profilePackages.delete(String(token)); try { fs.rmSync(pkg.file, { force: true }); } catch {}
+  return true;
 });
 ipcMain.handle('sync:manifest', async (event) => {
   const { dir } = resolveModsDir(loadConfig());
@@ -1032,27 +1060,44 @@ ipcMain.handle('sync:read', (_e, name, offset, length) => {
   try { fs.readSync(fd, buf, 0, size, start); } finally { fs.closeSync(fd); }
   return buf.toString('base64');
 });
-ipcMain.handle('sync:begin', (_e, name, size) => {
+ipcMain.handle('sync:begin', (_e, name, size, kind) => {
   const safe = path.basename(String(name));
-  if (!(safe === 'AgriNexusProfile.zip' || /^[^\\/]+\.zip$/i.test(safe)) || !Number.isSafeInteger(Number(size)) || Number(size) < 1 || Number(size) > 2 * 1024 * 1024 * 1024) throw new Error('Ungültige Datei oder Dateigröße.');
+  const isProfile = kind === 'profile';
+  if (!(isProfile ? safe === 'AgriNexusProfile.zip' : /^[^\\/]+\.zip$/i.test(safe) && safe.toLowerCase() !== 'agrinexusprofile.zip') || !Number.isSafeInteger(Number(size)) || Number(size) < 1 || Number(size) > 2 * 1024 * 1024 * 1024) throw new Error('Ungültige Datei oder Dateigröße.');
   const tmp = path.join(app.getPath('temp'), `agri-nexus-${crypto.randomBytes(12).toString('hex')}.part`);
   fs.writeFileSync(tmp, ''); const token = crypto.randomBytes(16).toString('hex');
-  syncTransfers.set(token, { tmp, name: safe, size: Number(size), received: 0 }); return token;
+  syncTransfers.set(token, { tmp, name: safe, kind: isProfile ? 'profile' : 'mod', size: Number(size), received: 0 }); return token;
 });
 ipcMain.handle('sync:chunk', (_e, token, data) => {
   const t = syncTransfers.get(String(token)); if (!t) throw new Error('Transfer unbekannt.');
-  const b = Buffer.from(String(data), 'base64'); if (b.length > 256 * 1024 || t.received + b.length > t.size) throw new Error('Ungültiger Datenblock.');
+  const encoded = String(data || '');
+  if (encoded.length > 350000 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('Ungültiger Datenblock.');
+  const b = Buffer.from(encoded, 'base64'); if (!b.length || b.length > 256 * 1024 || t.received + b.length > t.size) throw new Error('Ungültiger Datenblock.');
   fs.appendFileSync(t.tmp, b); t.received += b.length; return t.received;
 });
-ipcMain.handle('sync:finish', async (_e, token) => {
+ipcMain.handle('sync:cancel-transfer', (_e, token) => {
+  const transfer = syncTransfers.get(String(token)); if (!transfer) return false;
+  syncTransfers.delete(String(token)); try { fs.rmSync(transfer.tmp, { force: true }); } catch {}
+  return true;
+});
+ipcMain.handle('sync:finish', async (_e, token, expectedSha256) => {
   const t = syncTransfers.get(String(token)); if (!t) throw new Error('Transfer unbekannt.'); syncTransfers.delete(String(token));
   try {
     if (await isGameRunning()) throw new Error('Bitte das Spiel vor dem Import beenden.');
     if (t.received !== t.size) throw new Error('Transfer unvollständig.');
+    if (!/^[a-f0-9]{64}$/i.test(String(expectedSha256 || '')) || (await sha256File(t.tmp)).toLowerCase() !== String(expectedSha256).toLowerCase()) throw new Error('SHA-256 stimmt nicht. Die Datei wurde verworfen.');
     const z = new AdmZip(t.tmp);
-    if (t.name === 'AgriNexusProfile.zip') {
-      const entries = z.getEntries(), safeEntry = (name) => !name.startsWith('/') && !name.includes('\\') && !name.split('/').some((part) => part === '..');
-      if (entries.some((e) => !safeEntry(e.entryName)) || !z.getEntry('profile.json')) throw new Error('Profilpaket ungültig.');
+    const entries = z.getEntries();
+    const seenEntries = new Set(); let expandedBytes = 0;
+    for (const entry of entries) {
+      const cleanName = entry.entryName.replace(/\/$/, ''), key = cleanName.toLowerCase(), size = Number(entry.header?.size) || 0;
+      const parts = cleanName.split('/');
+      if (!cleanName || entry.entryName.startsWith('/') || /^[a-z]:/i.test(cleanName) || entry.entryName.includes('\\') || entry.entryName.includes('\0') || parts.some((part) => !part || part === '..' || part === '.' || part.includes(':') || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part)) || seenEntries.has(key) || size > 512 * 1024 * 1024 || entries.length > 20000) throw new Error('ZIP enthält zu viele, zu große oder ungültige Einträge.');
+      seenEntries.add(key); expandedBytes += size;
+      if (expandedBytes > 2 * 1024 * 1024 * 1024) throw new Error('Entpackte ZIP-Inhalte überschreiten 2 GiB.');
+    }
+    if (t.kind === 'profile') {
+      if (!z.getEntry('profile.json') || entries.some((e) => !['profile.json'].includes(e.entryName) && !e.entryName.startsWith('mods/') && !e.entryName.startsWith('savegames/'))) throw new Error('Profilpaket ungültig.');
       const cfg = loadConfig(), incoming = sanitizeProfile(JSON.parse(z.readAsText('profile.json')));
       incoming.id = `sync-${Date.now()}`; incoming.name = `${incoming.name} (Sync)`; incoming.modFolderMode = 'default'; incoming.modFolder = '';
       const sourceSave = incoming.savegame;
@@ -1182,12 +1227,18 @@ async function updatePresence(details = 'Launcher geöffnet') {
   try { const current = await isGameRunning(); discord.setActivity({ details: current ? `Farming Simulator 25${map ? ' · ' + map : ' wird gespielt'}` : String(details).slice(0, 128), state: `${p.name}${map ? ' · ' + map : ''} · ${activeMods} aktive Mods`.slice(0, 128), largeImageKey: 'agri_nexus', largeImageText: 'Agri Nexus', instance: false }); } catch { /* Discord may be closed */ }
 }
 function startDiscordRPC() {
+  if (!loadConfig().discordPresence || discord) return;
   try {
     RPC.register(DISCORD_APP_ID); discord = new RPC.Client({ transport: 'ipc' });
     discord.on('ready', () => { discordReady = true; updatePresence(); });
     discord.on('disconnected', () => { discordReady = false; });
     discord.login({ clientId: DISCORD_APP_ID }).catch(() => { discordReady = false; });
   } catch { discordReady = false; }
+}
+function stopDiscordRPC() {
+  discordReady = false;
+  if (discord) { try { discord.clearActivity(); } catch {} try { discord.destroy(); } catch {} }
+  discord = null;
 }
 
 // Aktives Profil → Mod-Ordner in gameSettings.xml umstellen

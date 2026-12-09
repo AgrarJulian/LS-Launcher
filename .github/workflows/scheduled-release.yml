@@ -1,0 +1,48 @@
+name: Scheduled Agri Nexus release
+
+on:
+  schedule:
+    # One-time target: 11 Dec 2026 at 00:00 in Europe/Berlin.
+    - cron: '0 0 11 12 *'
+      timezone: Europe/Berlin
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Guard this one-time release date
+        id: schedule-date
+        shell: pwsh
+        run: |
+          $zone = [System.TimeZoneInfo]::FindSystemTimeZoneById('W. Europe Standard Time')
+          $localNow = [System.TimeZoneInfo]::ConvertTime([DateTimeOffset]::UtcNow, $zone)
+          $publish = $localNow.ToString('yyyy-MM-dd') -eq '2026-12-11'
+          "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Node.js
+        if: steps.schedule-date.outputs.publish == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.schedule-date.outputs.publish == 'true'
+        run: npm ci
+
+      - name: Build NSIS installer and update metadata
+        if: steps.schedule-date.outputs.publish == 'true'
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Publish installer and update metadata to GitHub Releases
+        if: steps.schedule-date.outputs.publish == 'true'
+        run: node .github/scripts/publish-release.cjs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v1.0.9-beta

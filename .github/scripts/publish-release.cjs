@@ -5,7 +5,7 @@ const path = require('node:path');
 const https = require('node:https');
 
 const repository = process.env.GITHUB_REPOSITORY || 'AgrarJulian/LS-Launcher';
-const tag = process.env.GITHUB_REF_NAME;
+const tag = process.env.RELEASE_TAG || process.env.GITHUB_REF_NAME;
 const token = process.env.GH_TOKEN;
 const version = require('../../package.json').version;
 if (!token) throw new Error('Missing GH_TOKEN.');
@@ -100,15 +100,15 @@ async function main() {
       tag_name: tag,
       name: `Agri Nexus ${version}`,
       body: [
-        'Agri Nexus 1.0.8-beta',
+        `Agri Nexus ${version}`,
         '',
-        'Neu in dieser Version:',
-        '- ModHub-Browser und Download-Funktionen vollständig entfernt.',
-        '- Screenshot-Wasserzeichen mit Text oder eigenem Logo und Export als neue Datei.',
-        '- Rechner für Saatgut, Dünger, Kalk und Kauf-vs.-Lohnunternehmer.',
-        '- GPU-Informationen und gezieltes Leeren des Shader-Caches.',
-        '- Fehlerbericht-Tab mit automatischem App-Protokoll und erforderlichem Screenshot/Video.',
-        '- Erstellt ein bereinigtes ZIP und öffnet das GitHub-Issue-Formular zum manuellen Anhängen.',
+        'Änderungen in dieser Version:',
+        '- Serverstatus-Abfragen laufen im 60-Sekunden-Takt, fassen gleichzeitige Abrufe zusammen und verwenden ETag/Last-Modified, wenn der Feed dies unterstützt.',
+        '- Discord Rich Presence ist standardmäßig ausgeschaltet und lässt sich in den Einstellungen aktivieren.',
+        '- P2P-Mod- und Profilübertragungen fragen vor dem Senden und Annehmen nach Zustimmung und prüfen SHA-256 sowie ZIP-Inhalte.',
+        '- RP-Lobbys verlangen die Host-Freigabe für Beitritte; Spielpasswörter werden nur nach ausdrücklicher Freigabe geteilt.',
+        '- Der Updater prüft SHA-512-Metadaten und startet ein geladenes Update erst nach dem Klick auf „Jetzt neu starten“.',
+        '- Die Einstellungen und Datenschutzinformationen nennen externe Dienste und Netzwerkverbindungen.',
         '',
         'Enthält den Windows-Installer und die Metadaten für die In-App-Aktualisierung.'
       ].join('\n'),

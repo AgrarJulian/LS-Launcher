@@ -872,8 +872,20 @@ function drawBanner() {
 
 let syncPeer = null, syncConn = null, syncRemote = [], syncLocal = [], syncBusy = false, syncQueue = [];
 let syncProgressOff = null;
+let syncConsentResolver = null;
+function sendAfterPeerConsent(conn, startMessage) {
+  return new Promise((resolve) => {
+    let finished = false;
+    const done = (accepted) => { if (finished) return; finished = true; clearTimeout(timer); syncConsentResolver = null; resolve(accepted); };
+    const timer = setTimeout(() => done(false), 60000);
+    syncConsentResolver = done;
+    conn.send(startMessage);
+  });
+}
 function setupP2PSync() {
   const status = document.getElementById('sync-status'), compare = document.getElementById('sync-compare');
+  const allowedSendPeers = new WeakSet();
+  let expectedIncoming = new Map();
   const setStatus = (s) => { if (status) status.textContent = s; };
   const setProgress = (n) => { const bar = document.getElementById('sync-progress'); if (bar) bar.style.width = `${Math.max(0, Math.min(100, n))}%`; };
   if (syncProgressOff) syncProgressOff();
@@ -893,18 +905,37 @@ function setupP2PSync() {
     });
     conn.on('data', async (msg) => {
       try {
-        if (msg.type === 'manifest') {
-          syncRemote = msg.items || [];
+        if (msg.type === 'transfer-consent') {
+          syncConsentResolver?.(!!msg.accepted);
+        } else if (msg.type === 'transfer-rejected') {
+          syncQueue = []; expectedIncoming.clear(); setStatus(`Peer hat „${String(msg.name || 'Datei').slice(0, 100)}“ abgelehnt.`);
+        } else if (msg.type === 'profile-request-denied') {
+          setStatus('Profilübertragung vom sendenden Nutzer abgelehnt.');
+        } else if (msg.type === 'manifest') {
+          if (!Array.isArray(msg.items) || msg.items.length > 5000 || msg.items.some((x) => !x || typeof x.name !== 'string' || x.name.length > 255 || !/^[^\\/]+\.zip$/i.test(x.name) || !Number.isSafeInteger(x.size) || x.size < 1 || x.size > 2 * 1024 * 1024 * 1024 || !/^[a-f0-9]{64}$/i.test(x.sha256 || ''))) { setStatus('Abgelehnt: ungültige oder zu große Mod-Liste.'); return; }
+          syncRemote = msg.items;
           const local = await api.sync.manifest(), map = new Map(local.items.map((x) => [x.name.toLowerCase(), x]));
           const missing = syncRemote.filter((x) => !map.has(x.name.toLowerCase()) || map.get(x.name.toLowerCase()).sha256 !== x.sha256);
           compare.innerHTML = `<div class="toolbar"><p>${missing.length} fehlende oder abweichende ZIP-Mods · ${syncRemote.length} im Peer-Ordner</p>${missing.length ? '<button class="btn primary" id="sync-all">Alle fehlenden Mods synchronisieren</button>' : ''}</div>${missing.map((x) => `<div class="status-row"><span class="grow">${esc(x.name)} · ${fmtSize(x.size)}</span><button class="btn sm" data-sync-file="${esc(x.name)}">Nur diese Mod</button></div>`).join('') || '<p>Alle ZIP-Mods stimmen überein.</p>'}`;
-          const beginQueue = (names) => { syncQueue = names.slice(); setProgress(0); if (syncQueue.length) { const name = syncQueue.shift(); conn.send({ type: 'request', name }); setStatus(`Fordere ${name} an …`); } };
-          compare.querySelector('#sync-all')?.addEventListener('click', () => beginQueue(missing.map((x) => x.name)));
-          compare.querySelectorAll('[data-sync-file]').forEach((b) => b.onclick = () => beginQueue([b.dataset.syncFile]));
+          const beginQueue = (items) => {
+            if (!items.length) return;
+            const totalBytes = items.reduce((sum, item) => sum + item.size, 0);
+            if (!window.confirm(`${items.length} Mod-Datei(en) (${fmtSize(totalBytes)}) annehmen und im Mods-Ordner installieren? Mods können Spielcode enthalten. Nur von vertrauenswürdigen Personen annehmen.`)) return;
+            expectedIncoming = new Map(items.map((item) => [item.name, item]));
+            syncQueue = items.slice(); setProgress(0);
+            const item = syncQueue.shift(); conn.send({ type: 'request', name: item.name, sha256: item.sha256 }); setStatus(`Fordere ${item.name} an …`);
+          };
+          compare.querySelector('#sync-all')?.addEventListener('click', () => beginQueue(missing));
+          compare.querySelectorAll('[data-sync-file]').forEach((b) => b.onclick = () => beginQueue(missing.filter((x) => x.name === b.dataset.syncFile)));
           setStatus('Vergleich abgeschlossen.');
         } else if (msg.type === 'request') {
-          const meta = syncLocal.find((x) => x.name === msg.name); if (!meta) return;
-          conn.send({ type: 'file-start', name: meta.name, size: meta.size });
+          const meta = syncLocal.find((x) => x.name === msg.name); if (!meta || meta.sha256 !== msg.sha256) return;
+          if (!allowedSendPeers.has(conn)) {
+            if (!window.confirm(`Dieser Peer fordert „${meta.name}“ (${fmtSize(meta.size)}) aus deinem Mods-Ordner an. Möchtest du Mod-Übertragungen an diesen Peer für diese Sync-Sitzung freigeben?`)) { conn.send({ type: 'transfer-rejected', name: meta.name }); return; }
+            allowedSendPeers.add(conn);
+          }
+          const accepted = await sendAfterPeerConsent(conn, { type: 'file-start', name: meta.name, size: meta.size, sha256: meta.sha256 });
+          if (!accepted) return setStatus(`Peer hat „${meta.name}“ abgelehnt oder nicht bestätigt.`);
           for (let offset = 0; offset < meta.size; offset += 48 * 1024) {
             const data = await api.sync.read(meta.name, offset, Math.min(48 * 1024, meta.size - offset));
             conn.send({ type: 'file-chunk', data, sent: Math.min(meta.size, offset + 48 * 1024), size: meta.size });
@@ -913,8 +944,10 @@ function setupP2PSync() {
           }
           conn.send({ type: 'file-end' }); setStatus('Datei gesendet.');
         } else if (msg.type === 'profile-request') {
+          if (!window.confirm('Das vollständige aktive Profil einschließlich Mod-Auswahl und zugeordnetem Savegame wird an den verbundenen Peer gesendet. Savegames enthalten persönliche Spielstände. Nur fortfahren, wenn du dem Peer vertraust.')) { conn.send({ type: 'profile-request-denied' }); return; }
           const pkg = await api.sync.profile();
-          conn.send({ type: 'profile-start', name: pkg.name, size: pkg.size, token: pkg.token });
+          const accepted = await sendAfterPeerConsent(conn, { type: 'profile-start', name: pkg.name, size: pkg.size, token: pkg.token, sha256: pkg.sha256 });
+          if (!accepted) { await api.sync.cancelProfile(pkg.token); return setStatus('Profilübertragung vom Peer abgelehnt oder nicht bestätigt.'); }
           for (let offset = 0; offset < pkg.size; offset += 48 * 1024) {
             const data = await api.sync.read('profile:' + pkg.token, offset, Math.min(48 * 1024, pkg.size - offset));
             conn.send({ type: 'profile-chunk', data });
@@ -923,30 +956,44 @@ function setupP2PSync() {
           }
           conn.send({ type: 'profile-end' });
         } else if (msg.type === 'profile-start') {
-          syncBusy = true; window._syncToken = await api.sync.begin(msg.name, msg.size); window._syncName = msg.name; window._syncSize = msg.size; window._syncReceived = 0;
+          if (syncBusy) { conn.send({ type: 'transfer-consent', accepted: false }); return; }
+          const accepted = /^[a-f0-9]{64}$/i.test(msg.sha256 || '') && Number.isSafeInteger(msg.size) && msg.size > 0 && msg.size <= 2 * 1024 * 1024 * 1024 && window.confirm(`Vollständiges Profilpaket empfangen? Es kann Mods und ein Savegame enthalten (${fmtSize(msg.size)}). Die Datei wird geprüft, Mods können aber Spielcode enthalten. Nur von vertrauenswürdigen Personen annehmen.`);
+          if (!accepted) { conn.send({ type: 'transfer-consent', accepted: false }); return; }
+          syncBusy = true; window._syncToken = await api.sync.begin(msg.name, msg.size, 'profile'); window._syncName = msg.name; window._syncSize = msg.size; window._syncExpectedHash = msg.sha256; window._syncReceived = 0;
+          conn.send({ type: 'transfer-consent', accepted: true });
         } else if (msg.type === 'profile-chunk') {
           window._syncReceived = await api.sync.chunk(window._syncToken, msg.data);
           setProgress(window._syncReceived / window._syncSize * 100);
           setStatus(`Empfange Profil: ${Math.min(100, Math.round(window._syncReceived / window._syncSize * 100))}%`);
         } else if (msg.type === 'profile-end') {
-          const result = await api.sync.finish(window._syncToken); syncBusy = false;
+          const result = await api.sync.finish(window._syncToken, window._syncExpectedHash); syncBusy = false;
+          window._syncToken = '';
           if (result.ok && result.profile) cfg = await api.config.get();
           setStatus(result.ok ? `Profil empfangen: ${result.file}` : result.error); if (result.ok) await loadMods();
         } else if (msg.type === 'file-start') {
-          syncBusy = true; window._syncToken = await api.sync.begin(msg.name, msg.size); window._syncName = msg.name; window._syncSize = msg.size; window._syncReceived = 0;
+          const expected = expectedIncoming.get(msg.name);
+          if (syncBusy) { conn.send({ type: 'transfer-consent', accepted: false }); return; }
+          const accepted = !!expected && expected.size === msg.size && expected.sha256 === msg.sha256 && /^[a-f0-9]{64}$/i.test(msg.sha256 || '') && Number.isSafeInteger(msg.size) && msg.size > 0 && msg.size <= 2 * 1024 * 1024 * 1024;
+          if (!accepted) { conn.send({ type: 'transfer-consent', accepted: false }); return; }
+          syncBusy = true; window._syncToken = await api.sync.begin(msg.name, msg.size, 'mod'); window._syncName = msg.name; window._syncSize = msg.size; window._syncExpectedHash = msg.sha256; window._syncReceived = 0;
+          conn.send({ type: 'transfer-consent', accepted: true });
         } else if (msg.type === 'file-chunk') {
           window._syncReceived = await api.sync.chunk(window._syncToken, msg.data);
           setProgress(window._syncReceived / window._syncSize * 100);
           setStatus(`Empfange ${window._syncName}: ${Math.min(100, Math.round(window._syncReceived / window._syncSize * 100))}%`);
         } else if (msg.type === 'file-end') {
-          const result = await api.sync.finish(window._syncToken); syncBusy = false;
-          if (!result.ok) { syncQueue = []; setStatus(result.error); }
-          else if (syncQueue.length) { const name = syncQueue.shift(); conn.send({ type: 'request', name }); setStatus(`Empfangen: ${result.file} · fordere ${name} an …`); }
-          else { setStatus(`Synchronisierung abgeschlossen: ${result.file}`); await loadMods(); }
+          const result = await api.sync.finish(window._syncToken, window._syncExpectedHash); syncBusy = false;
+          window._syncToken = '';
+          if (!result.ok) { syncQueue = []; expectedIncoming.clear(); setStatus(result.error); }
+          else {
+            expectedIncoming.delete(result.file);
+            if (syncQueue.length) { const item = syncQueue.shift(); conn.send({ type: 'request', name: item.name, sha256: item.sha256 }); setStatus(`Empfangen: ${result.file} · fordere ${item.name} an …`); }
+            else { setStatus(`Synchronisierung abgeschlossen: ${result.file}`); await loadMods(); }
+          }
         }
-      } catch (err) { syncBusy = false; setStatus('Sync-Fehler: ' + err.message); }
+      } catch (err) { if (window._syncToken) await api.sync.cancelTransfer(window._syncToken); window._syncToken = ''; syncBusy = false; setStatus('Sync-Fehler: ' + err.message); }
     });
-    conn.on('close', () => setStatus('Verbindung geschlossen.'));
+    conn.on('close', () => { if (window._syncToken) api.sync.cancelTransfer(window._syncToken); window._syncToken = ''; syncBusy = false; expectedIncoming.clear(); if (syncConsentResolver) syncConsentResolver(false); setStatus('Verbindung geschlossen.'); });
     conn.on('error', (e) => setStatus('Verbindungsfehler: ' + e.message));
   };
   document.getElementById('sync-host').onclick = () => {
@@ -1527,10 +1574,19 @@ function serverForm() {
   m.el.querySelector('#s-name').focus();
 }
 
+let statusPollTimer = null;
+let statusLoadPending = false;
+function stopStatusPolling() {
+  if (statusPollTimer) clearInterval(statusPollTimer);
+  statusPollTimer = null;
+}
+
 pages.status = {
   title: 'Server Status',
   icon: I.server,
   async render() {
+    // Direct re-renders (e.g. Refresh or server deletion) must replace the old timer.
+    stopStatusPolling();
     view.innerHTML =
       head('Server Status', 'Erreichbarkeit der GIANTS-Dienste und deiner Lieblingsserver.', `<button class="btn" id="s-add">${I.plus}Server hinzufügen</button><button class="btn primary" id="s-ref">${I.refresh}Prüfen</button>`) +
       `<div class="stack"><div class="card"><h2>Lieblingsserver</h2><div id="s-cus">${cfg.servers.length ? '<span class="spin"></span>' : emptyBox('Noch keine Server', 'Füge einen Multiplayer-Server hinzu, um Spieleranzahl und Map zu sehen.')}</div></div>
@@ -1556,23 +1612,27 @@ pages.status = {
     };
 
     const load = async () => {
-      const res = await api.status.check();
-      if (page !== 'status') return;
-      document.getElementById('s-off').innerHTML = res.official.map(row).join('');
-      if (cfg.servers.length) {
-        document.getElementById('s-cus').innerHTML = res.custom.map(srv).join('');
-        view.querySelectorAll('[data-srv]').forEach((b) => {
-          b.onclick = async () => {
-            cfg.servers.splice(parseInt(b.dataset.srv, 10), 1);
-            await persist();
-            pages.status.render();
-          };
-        });
-      }
-      document.getElementById('s-time').textContent = 'Zuletzt geprüft: ' + fmtDate(res.checkedAt) + ' · aktualisiert sich alle 30 Sekunden';
+      if (statusLoadPending) return;
+      statusLoadPending = true;
+      try {
+        const res = await api.status.check();
+        if (page !== 'status') return;
+        document.getElementById('s-off').innerHTML = res.official.map(row).join('');
+        if (cfg.servers.length) {
+          document.getElementById('s-cus').innerHTML = res.custom.map(srv).join('');
+          view.querySelectorAll('[data-srv]').forEach((b) => {
+            b.onclick = async () => {
+              cfg.servers.splice(parseInt(b.dataset.srv, 10), 1);
+              await persist();
+              pages.status.render();
+            };
+          });
+        }
+        document.getElementById('s-time').textContent = 'Zuletzt geprüft: ' + fmtDate(res.checkedAt) + ' · aktualisiert sich alle 60 Sekunden';
+      } finally { statusLoadPending = false; }
     };
     await load();
-    timers.push(setInterval(load, 30000));
+    if (page === 'status') statusPollTimer = setInterval(load, 60000);
   }
 };
 
@@ -1597,6 +1657,12 @@ pages.settings = {
             <select class="input preference-select" id="st-language"><option value="de" ${cfg.language !== 'en' ? 'selected' : ''}>Deutsch</option><option value="en" ${cfg.language === 'en' ? 'selected' : ''}>English</option></select></div>
           <div class="setting"><div><b>Design</b><small>Wähle ein helles, dunkles oder systemgesteuertes Farbschema.</small></div>
             <select class="input preference-select" id="st-theme"><option value="dark" ${cfg.theme === 'dark' ? 'selected' : ''}>Dunkel</option><option value="light" ${cfg.theme === 'light' ? 'selected' : ''}>Hell</option><option value="system" ${cfg.theme === 'system' ? 'selected' : ''}>Wie im Betriebssystem</option></select></div>
+        </div>
+        <div class="card"><h2>Datenschutz &amp; Netzwerk</h2>
+          <div class="setting"><div><b>Discord Rich Presence</b><small>Teilt Profilname, Kartenname und aktive Mod-Anzahl mit Discord. Ausschalten beendet und löscht den aktuellen Status.</small></div>
+            <label class="switch"><input type="checkbox" id="st-discord" ${cfg.discordPresence !== false ? 'checked' : ''}><span></span></label></div>
+          <p class="note">Externe Dienste: GitHub für Updates, Partnerliste und manuell abgesendete Fehlerberichte; Discord für Rich Presence (abschaltbar); PeerJS Cloud (0.peerjs.com über HTTPS/WSS, Port 443) für Lobby-Signalisierung; Google STUN (stun.l.google.com:19302) kann bei WebRTC Verbindungsdaten wie deine IP-Adresse sehen. Status-Abfragen nutzen die von dir eingetragenen Server-URLs; der RP-Savegame-Abgleich nutzt die vom Admin angegebene HTTPS-Adresse. Bestätigte P2P-Dateien gehen direkt über den verschlüsselten WebRTC-DataChannel an den Peer.</p>
+          <p class="note">Spielstände, Profile und Mods werden nicht automatisch an Agri-Nexus-Server gesendet. Berichte werden lokal vorbereitet und erst nach deiner Bestätigung manuell an GitHub angehängt.</p>
         </div>
         <div class="card"><h2>Pfade</h2>
           ${row('st-game', 'Spiel (FarmingSimulator2025.exe)', 'Wird beim Start ausgeführt.', cfg.gamePath, 'file', '<button class="btn" id="st-detect">Erkennen</button>')}
@@ -1653,6 +1719,7 @@ pages.settings = {
       cfg.autoBackupKeep = parseInt(document.getElementById('st-keep').value, 10) || 10;
       cfg.language = languageSelect.value;
       cfg.theme = themeSelect.value;
+      cfg.discordPresence = document.getElementById('st-discord').checked;
       const saved = await persist();
       applyPreferences(saved);
       L.sig = '';
@@ -1721,7 +1788,7 @@ pages.about = {
     const link = (u) => `<a data-ext="https://${u}">${u}</a>`;
     view.innerHTML = `<div class="card about">
       <div class="about-head"><img src="../assets/icon.png" alt="">
-        <div><h2>Agri Nexus v1.0.8-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
+        <div><h2>Agri Nexus v1.0.9-beta</h2><p>Freies Open-Source-Verwaltungstool für den Landwirtschafts-Simulator 25</p></div></div>
       <hr>
       <section><h3>Projekt &amp; Community</h3>
         <ul>
@@ -1837,7 +1904,13 @@ async function rpDownloadSavegame() {
   if (el) el.textContent = result.ok ? `Aktualisiert ${fmtDate(result.downloadedAt)} · ${fmtSize(result.bytes)}` : result.error;
   if (!result.ok) toast('Admin-Savegame-Sync: ' + result.error, true);
 }
-function rpPublish() { if (!rpHost) return; for (const c of rpConnections.values()) rpSend(c, { type: 'snapshot', state: rpState }); renderRP(); }
+function rpPublish() {
+  if (!rpHost) return;
+  // Keep the game password on the host unless a member asks and the host approves.
+  const publicState = { ...rpState, server: { ...rpState.server, password: '' } };
+  for (const c of rpConnections.values()) rpSend(c, { type: 'snapshot', state: publicState });
+  renderRP();
+}
 function rpApplyAction(conn, m) {
   if (!rpHost || !rpState || !m || !m.action) return;
   const actor = rpState.members.find((x) => x.id === conn.peer), managed = (farmId) => actor && (actor.role === 'Admin' || (actor.role === 'Hofleiter' && actor.farmId === farmId));
@@ -1879,72 +1952,98 @@ function rpApplyAction(conn, m) {
   if (m.action === 'deleteTask') { const task = rpState.tasks.find((x) => x.id === m.taskId); if (task && managed(task.farmId)) rpState.tasks = rpState.tasks.filter((x) => x.id !== m.taskId); }
   rpPublish();
 }
-function rpHandle(conn, msg) {
+async function rpHandle(conn, msg) {
   if (msg?.type === 'hello' && rpHost) {
     if (rpState.locked) { rpSend(conn, { type: 'kick', reason: 'Lobby ist gesperrt.' }); conn.close(); return; }
+    if (!window.confirm(`${String(msg.name || 'Spieler').slice(0, 32)} möchte deiner RP-Lobby beitreten. Zulassen?`)) { rpSend(conn, { type: 'kick', reason: 'Beitritt vom Admin nicht freigegeben.' }); conn.close(); return; }
     const member = { id: conn.peer, name: String(msg.name || 'Spieler').slice(0, 32), farmId: '', role: 'Freiberufler', acceptedRules: false, workMinutes: 0, shiftStartedAt: 0 };
-    rpState.members = rpState.members.filter((x) => x.id !== conn.peer).concat(member); rpSend(conn, { type: 'snapshot', state: rpState }); rpPublish(); return;
+    rpState.members = rpState.members.filter((x) => x.id !== conn.peer).concat(member); rpPublish(); return;
+  }
+  if (msg?.type === 'password-request' && rpHost) {
+    const member = rpState.members.find((x) => x.id === conn.peer);
+    if (!member || !rpState.server.password) { rpSend(conn, { type: 'notice', text: 'Kein Spielpasswort hinterlegt.' }); return; }
+    if (window.confirm(`${member.name} fragt nach dem Spielserver-Passwort. Nur zustimmen, wenn du dieser Person vertraust.`)) rpSend(conn, { type: 'server-password', password: rpState.server.password });
+    else rpSend(conn, { type: 'notice', text: 'Der Admin hat die Passwortfreigabe abgelehnt.' });
+    return;
   }
   if (msg?.type === 'action' && rpHost) return rpApplyAction(conn, msg);
   if (msg?.type === 'snapshot' && !rpHost) { rpState = msg.state; renderRP(); return; }
+  if (msg?.type === 'server-password' && !rpHost) { if (rpState?.server) rpState.server.password = String(msg.password || '').slice(0, 128); renderRP(); toast('Der Admin hat das Spielpasswort freigegeben.'); return; }
   if (msg?.type === 'notice' && !rpHost) { toast(msg.text || 'Lobby-Aktion nicht erlaubt.', true); return; }
   if (msg?.type === 'kick' && !rpHost) { toast(msg.reason || 'Du wurdest aus der Lobby entfernt.', true); try { rpConn?.close(); rpPeer?.destroy(); } catch {} rpState = null; rpHost = false; renderRP(); return; }
-  if (msg?.type === 'sync-mods' && !rpHost) { rpSyncClient(conn, msg.items || []); return; }
-  if (msg?.type === 'mod-request' && rpHost) { rpSendMod(conn, msg.name); return; }
+  if (msg?.type === 'sync-mods' && !rpHost) { await rpSyncClient(conn, msg.items || []); return; }
+  if (msg?.type === 'mod-request' && rpHost) { rpSendMod(conn, msg.name, msg.sha256); return; }
   if (msg?.type === 'mod-sync-total' && rpHost) { if (msg.total > 0) rpStartPending.add(conn.peer); else { rpStartPending.delete(conn.peer); if (rpStartPending.size === 0 && rpStarting) rpLaunchSession(); } return; }
   if (msg?.type === 'mod-sync-done' && rpHost) { rpStartPending.delete(conn.peer); if (rpStartPending.size === 0 && rpStarting) rpLaunchSession(); return; }
   if (msg?.type === 'mod-sync-failed' && rpHost) { rpStarting = false; rpStartPending.clear(); toast(`${msg.name || 'Ein Client'}: Mod-Sync fehlgeschlagen. Session nicht gestartet.`, true); return; }
-  if (msg?.type === 'mod-start' && !rpHost) { rpStartReceive(msg); return; }
-  if (msg?.type === 'mod-chunk' && !rpHost) { rpReceiveChunk(conn, msg); return; }
-  if (msg?.type === 'mod-end' && !rpHost) { rpFinishReceive(conn); return; }
+  if (msg?.type === 'mod-start' && !rpHost) { await rpStartReceive(msg, conn); return; }
+  if (msg?.type === 'mod-chunk' && !rpHost) { await rpReceiveChunk(conn, msg); return; }
+  if (msg?.type === 'mod-end' && !rpHost) { await rpFinishReceive(conn); return; }
   if (msg?.type === 'launch-session' && !rpHost) {
+    if (rpState?.server) rpState.server.password = String(msg.server?.password || '').slice(0, 128);
     toast(`RP-Session startet. Server: ${msg.server.ip}:${msg.server.port}. Öffne Multiplayer und suche den Server; ein Direktbeitritt per IP ist nicht verfügbar.`, true);
     api.launch().then((r) => { if (!r.ok) toast(r.error, true); }); return;
   }
 }
-let rpConn = null, rpReceiveToken = '', rpReceiveSize = 0, rpReceiveName = '';
+let rpConn = null, rpReceiveToken = '', rpReceiveSize = 0, rpReceiveName = '', rpReceiveHash = '';
 let rpSyncQueue = [], rpSyncExpected = 0, rpSyncReceived = 0, rpStartPending = new Set(), rpStarting = false;
 async function rpSyncClient(conn, hostItems) {
+  if (!Array.isArray(hostItems) || hostItems.length > 5000 || hostItems.some((x) => !x || typeof x.name !== 'string' || x.name.length > 255 || !/^[^\\/]+\.zip$/i.test(x.name) || !Number.isSafeInteger(x.size) || x.size < 1 || x.size > 2 * 1024 * 1024 * 1024 || !/^[a-f0-9]{64}$/i.test(x.sha256 || ''))) { rpSend(conn, { type: 'mod-sync-failed', name: 'Ungültige Mod-Liste' }); toast('Ungültige Mod-Liste vom Host.', true); return; }
   const local = await api.sync.manifest(), map = new Map(local.items.map((x) => [x.name.toLowerCase(), x]));
   rpSyncQueue = hostItems.filter((x) => !map.has(x.name.toLowerCase()) || map.get(x.name.toLowerCase()).sha256 !== x.sha256);
   rpSyncExpected = rpSyncQueue.length; rpSyncReceived = 0;
+  const totalSize = rpSyncQueue.reduce((sum, item) => sum + item.size, 0);
+  if (rpSyncQueue.length && !window.confirm(`Der Lobby-Host möchte ${rpSyncQueue.length} Mod-Datei(en) (${fmtSize(totalSize)}) übertragen und in deinen Mods-Ordner installieren. Mods können Spielcode enthalten. Prüfe, ob du dem Host vertraust. Fortfahren?`)) { rpSyncQueue = []; rpSend(conn, { type: 'mod-sync-failed', name: 'Mod-Sync abgelehnt' }); return; }
   rpSend(conn, { type: 'mod-sync-total', total: rpSyncExpected });
-  if (rpSyncQueue.length) rpSend(conn, { type: 'mod-request', name: rpSyncQueue.shift().name });
+  if (rpSyncQueue.length) { const item = rpSyncQueue.shift(); rpSend(conn, { type: 'mod-request', name: item.name, sha256: item.sha256 }); }
   else rpSend(conn, { type: 'mod-sync-done' });
   const missing = rpSyncExpected;
   toast(`${missing} Mods werden für die RP-Lobby synchronisiert.`);
 }
-async function rpSendMod(conn, name) {
-  const manifest = await api.sync.manifest(), meta = manifest.items.find((x) => x.name === name); if (!meta) return;
-  rpSend(conn, { type: 'mod-start', name, size: meta.size });
+async function rpSendMod(conn, name, expectedHash) {
+  const manifest = await api.sync.manifest(), meta = manifest.items.find((x) => x.name === name && x.sha256 === expectedHash);
+  if (!meta) { rpSend(conn, { type: 'mod-sync-failed', name: 'Mod wurde seit dem Vergleich geändert.' }); return; }
+  rpSend(conn, { type: 'mod-start', name, size: meta.size, sha256: meta.sha256 });
   for (let offset = 0; offset < meta.size; offset += 48 * 1024) {
     rpSend(conn, { type: 'mod-chunk', data: await api.sync.read(name, offset, Math.min(48 * 1024, meta.size - offset)) });
     while (conn.dataChannel && conn.dataChannel.bufferedAmount > 1024 * 1024) await new Promise((r) => setTimeout(r, 40));
   }
   rpSend(conn, { type: 'mod-end' });
 }
-async function rpStartReceive(msg) { rpReceiveName = msg.name; rpReceiveSize = msg.size; rpReceiveToken = await api.sync.begin(msg.name, msg.size); }
-async function rpReceiveChunk(conn, msg) { if (rpReceiveToken) await api.sync.chunk(rpReceiveToken, msg.data); }
+async function rpStartReceive(msg, conn) {
+  if (!/^[a-f0-9]{64}$/i.test(msg.sha256 || '') || !Number.isSafeInteger(msg.size) || msg.size < 1 || msg.size > 2 * 1024 * 1024 * 1024) { rpSend(conn, { type: 'mod-sync-failed', name: 'Ungültige Datei-Metadaten' }); return; }
+  try { rpReceiveName = msg.name; rpReceiveSize = msg.size; rpReceiveHash = msg.sha256; rpReceiveToken = await api.sync.begin(msg.name, msg.size, 'mod'); }
+  catch { rpSend(conn, { type: 'mod-sync-failed', name: 'Datei konnte nicht angenommen werden' }); }
+}
+async function rpReceiveChunk(conn, msg) {
+  if (!rpReceiveToken) return;
+  try { await api.sync.chunk(rpReceiveToken, msg.data); }
+  catch { await api.sync.cancelTransfer(rpReceiveToken); rpReceiveToken = ''; rpSend(conn, { type: 'mod-sync-failed', name: rpReceiveName }); }
+}
 async function rpFinishReceive(conn) {
   if (!rpReceiveToken) return;
-  const r = await api.sync.finish(rpReceiveToken); rpReceiveToken = '';
+  const r = await api.sync.finish(rpReceiveToken, rpReceiveHash); rpReceiveToken = ''; rpReceiveHash = '';
   if (!r.ok) { toast(r.error, true); rpSend(conn, { type: 'mod-sync-failed', name: rpReceiveName }); return; }
   rpSyncReceived++;
-  if (rpSyncQueue.length) rpSend(conn, { type: 'mod-request', name: rpSyncQueue.shift().name });
+  if (rpSyncQueue.length) { const item = rpSyncQueue.shift(); rpSend(conn, { type: 'mod-request', name: item.name, sha256: item.sha256 }); }
   else rpSend(conn, { type: 'mod-sync-done' });
   toast(`Synchronisiert: ${r.file}`);
 }
 async function rpLaunchSession() {
   if (!rpHost || !rpStarting || rpStartPending.size) return;
   rpStarting = false;
-  for (const c of rpConnections.values()) rpSend(c, { type: 'launch-session', server: rpState.server });
+  const serverInfo = { ip: rpState.server.ip, port: rpState.server.port, password: rpMayShareGamePassword ? rpState.server.password : '' };
+  for (const c of rpConnections.values()) rpSend(c, { type: 'launch-session', server: serverInfo });
+  rpMayShareGamePassword = false;
   const launch = await api.launch(); if (!launch.ok) toast(launch.error, true);
   toast('Spiel gestartet. Der Multiplayer-Server muss im Spielbrowser ausgewählt werden.');
 }
+let rpMayShareGamePassword = false;
 function rpCreateConn(conn) {
+  let messageQueue = Promise.resolve();
   conn.on('open', () => { if (!rpHost) rpSend(conn, { type: 'hello', name: rpName }); });
-  conn.on('data', (m) => rpHandle(conn, m));
-  conn.on('close', () => { rpConnections.delete(conn.peer); rpStartPending.delete(conn.peer); if (rpHost && rpState) { rpState.members = rpState.members.filter((x) => x.id !== conn.peer); rpPublish(); if (rpStarting && rpStartPending.size === 0) rpLaunchSession(); } });
+  conn.on('data', (m) => { messageQueue = messageQueue.then(() => rpHandle(conn, m)).catch((err) => toast('Lobby-Nachricht abgelehnt: ' + err.message, true)); });
+  conn.on('close', () => { if (rpReceiveToken) api.sync.cancelTransfer(rpReceiveToken); rpReceiveToken = ''; rpReceiveHash = ''; rpConnections.delete(conn.peer); rpStartPending.delete(conn.peer); if (rpHost && rpState) { rpState.members = rpState.members.filter((x) => x.id !== conn.peer); rpPublish(); if (rpStarting && rpStartPending.size === 0) rpLaunchSession(); } });
   if (rpHost) rpConnections.set(conn.peer, conn);
 }
 
@@ -1988,7 +2087,7 @@ async function renderRP() {
   const accepted = admin || !!localMember?.acceptedRules;
   const myFarm = farms.find((f) => f.id === localMember?.farmId);
   view.innerHTML = head('RP & Party Network', `${admin ? 'Admin' : 'Mitglied'} · Raum ${esc(rpPeer?.id?.replace(/^RPX/, '') || '')}`, admin ? `<button class="btn primary" id="rp-start">Start RP Session</button><button class="btn" id="rp-lock">${rpState.locked ? 'Lobby entsperren' : 'Lobby sperren'}</button>` : '') +
-   `<div class="g-2"><div class="card"><h2>Lobby &amp; Server</h2><p>${members.length} Spieler · ${rpState.locked ? 'gesperrt' : 'offen'}</p>${admin ? `<div class="form-row"><div class="field"><label>Server-IP / Hostname</label><input class="input" id="rp-ip" value="${esc(rpState.server.ip)}" placeholder="server.example.net"></div><div class="field"><label>Port</label><input class="input" id="rp-port" value="${esc(rpState.server.port)}" placeholder="10823"></div></div><div class="field"><label>Spielpasswort</label><input class="input" id="rp-password" type="password" value="${esc(rpState.server.password)}"></div><button class="btn" id="rp-save-server">Serverdaten speichern</button>` : `<p>Server: ${esc(rpState.server.ip || 'noch nicht gesetzt')}:${esc(rpState.server.port)} · Passwort ${esc(rpState.server.password || 'nicht gesetzt')}</p>`}<div class="status-row"><span class="grow"><b>Mitglieder</b>${members.map((m) => `<small>${esc(m.name)} · ${esc(m.role)}${m.farmId ? ' · ' + esc(farms.find((f) => f.id === m.farmId)?.name || '') : ''}</small>`).join('')}</span>${admin ? members.filter((m) => m.id !== rpMemberId).map((m) => `<button class="btn sm danger" data-rp-kick="${esc(m.id)}">Kick ${esc(m.name)}</button>`).join('') : ''}</div></div>
+   `<div class="g-2"><div class="card"><h2>Lobby &amp; Server</h2><p>${members.length} Spieler · ${rpState.locked ? 'gesperrt' : 'offen'}</p>${admin ? `<div class="form-row"><div class="field"><label>Server-IP / Hostname</label><input class="input" id="rp-ip" value="${esc(rpState.server.ip)}" placeholder="server.example.net"></div><div class="field"><label>Port</label><input class="input" id="rp-port" value="${esc(rpState.server.port)}" placeholder="10823"></div></div><div class="field"><label>Spielpasswort</label><input class="input" id="rp-password" type="password" value="${esc(rpState.server.password)}"></div><button class="btn" id="rp-save-server">Serverdaten speichern</button><small>Passwort bleibt beim Host. Mitglieder sehen es erst nach deiner einzelnen Freigabe oder nach bestätigter Freigabe für „Start RP Session“.</small>` : `<p>Server: ${esc(rpState.server.ip || 'noch nicht gesetzt')}:${esc(rpState.server.port)} · Passwort ${rpState.server.password ? `<input class="input mono" type="password" readonly value="${esc(rpState.server.password)}">` : 'nicht freigegeben'}</p>${!rpState.server.password ? '<button class="btn sm" id="rp-password-request">Passwort beim Admin anfragen</button>' : ''}`}<div class="status-row"><span class="grow"><b>Mitglieder</b>${members.map((m) => `<small>${esc(m.name)} · ${esc(m.role)}${m.farmId ? ' · ' + esc(farms.find((f) => f.id === m.farmId)?.name || '') : ''}</small>`).join('')}</span>${admin ? members.filter((m) => m.id !== rpMemberId).map((m) => `<button class="btn sm danger" data-rp-kick="${esc(m.id)}">Kick ${esc(m.name)}</button>`).join('') : ''}</div></div>
    <div class="card"><h2>Höfe &amp; Rollen</h2>${admin ? `<div class="toolbar"><input class="input" id="rp-farm-name" placeholder="Hof Erlengrat"><button class="btn" id="rp-add-farm">Hof erstellen</button><input class="input" id="rp-structure" placeholder="Gebäude / Struktur"><button class="btn" id="rp-add-structure">Struktur hinzufügen</button></div>` : ''}${farms.map((f) => `<div class="status-row"><span class="grow"><b>${esc(f.name)}</b><small>${(f.structures || []).map(esc).join(' · ') || 'Keine Strukturen'} · ${members.filter((m) => m.farmId === f.id).length} Spieler</small></span>${!admin ? `<button class="btn sm" data-rp-joinfarm="${esc(f.id)}">Hof beitreten</button>` : `<select class="input" data-rp-farm="${esc(f.id)}"><option value="">Spieler zuweisen …</option>${members.filter((m) => m.id !== rpMemberId).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')}</select>`}</div>`).join('') || emptyBox('Noch keine Höfe', 'Der Admin kann den ersten Hof erstellen.')}${admin ? members.filter((m) => m.id !== rpMemberId && m.farmId).map((m) => `<div class="toolbar"><span>${esc(m.name)} · ${esc(farms.find((f) => f.id === m.farmId)?.name || '')}</span><select class="input" data-rp-role="${esc(m.id)}"><option ${m.role === 'Hofleiter' ? 'selected' : ''}>Hofleiter</option><option ${m.role === 'Mitarbeiter' ? 'selected' : ''}>Mitarbeiter</option><option ${m.role === 'Freiberufler' ? 'selected' : ''}>Freiberufler</option></select></div>`).join('') : ''}</div></div>
    <div class="card" style="margin-top:16px"><h2>Task Board · Arbeitsverträge</h2>${canPostTasks ? `<div class="form-row"><div class="field"><label>Auftrag</label><input class="input" id="rp-task-title" placeholder="Feld-Ernte / Ballentransport"></div><div class="field"><label>Hof</label><select class="input" id="rp-task-farm">${manageableFarms.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('')}</select></div><div class="field"><label>Belohnung (€)</label><input class="input" id="rp-task-reward" type="number" min="0" value="500"></div><div class="field"><label>Ziel-Feld</label><input class="input" id="rp-task-field" placeholder="Feld 12"></div><div class="field"><label>Benötigte Maschinen</label><input class="input" id="rp-task-machinery" placeholder="Mähdrescher, Anhänger"></div><div class="field"><label>Abschluss-Screenshot</label><select class="input" id="rp-task-shot"><option value="">Keiner</option>${gallery.items.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')}</select></div></div><button class="btn primary" id="rp-add-task">Vertrag veröffentlichen</button>` : ''}<div class="rp-task-grid">${tasks.map((t) => `<article class="card"><div class="pc-tags"><span class="tag">${esc(t.status)}</span><span class="tag">${esc(farms.find((f) => f.id === t.farmId)?.name || 'Hof')}</span></div><h3>${esc(t.title)}</h3><p>${esc(t.details || '')}</p><div class="pc-info"><dt>Belohnung</dt><dd>${eur(t.reward)}</dd><dt>Feld</dt><dd>${esc(t.field || '–')}</dd><dt>Maschinen</dt><dd>${esc(t.machinery || '–')}</dd><dt>Zugewiesen</dt><dd>${esc(t.assignedTo ? memberName(t.assignedTo) : 'Offen')}</dd></div>${t.screenshot ? `<button class="btn sm" data-rp-shot="${esc(t.screenshot)}">Abschlussbild: ${esc(t.screenshot)}</button>` : ''}${t.status === 'Completed' && canManageFarm(t.farmId) ? `<select class="input" data-rp-shotselect="${esc(t.id)}"><option value="">Screenshot anhängen …</option>${gallery.items.map((x) => `<option value="${esc(x.name)}" ${x.name === t.screenshot ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>` : ''}${canManageFarm(t.farmId) ? `<div class="pc-actions"><select class="input" data-rp-assign="${esc(t.id)}"><option value="">Spieler zuweisen …</option>${members.filter((m) => m.farmId === t.farmId).map((m) => `<option value="${esc(m.id)}" ${m.id === t.assignedTo ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select><button class="btn sm" data-rp-complete="${esc(t.id)}">Abschließen</button><button class="btn sm danger" data-rp-delete="${esc(t.id)}">Entfernen</button></div>` : t.status === 'Open' ? `<button class="btn sm" data-rp-apply="${esc(t.id)}">Auftrag annehmen</button>` : ''}</article>`).join('') || emptyBox('Keine Verträge', 'Veröffentliche einen Auftrag für die Höfe.')}</div></div>`;
   if (admin && q('#rp-structure')) {
@@ -2046,16 +2145,21 @@ async function renderRP() {
     view.querySelectorAll('[data-rp-delete]').forEach((b) => b.onclick = () => rpAct('deleteTask', { taskId: b.dataset.rpDelete }));
     view.querySelectorAll('[data-rp-shotselect]').forEach((s) => s.onchange = () => rpAct('attachScreenshot', { taskId: s.dataset.rpShotselect, screenshot: s.value }));
     q('#rp-start').onclick = async () => {
+      rpMayShareGamePassword = !!rpState.server.password && !!rpConnections.size && window.confirm('Das Spielpasswort wird nach dem Mod-Abgleich an alle aktuell verbundenen Lobby-Mitglieder gesendet. Nur fortfahren, wenn alle Empfänger es erhalten sollen.');
+      if (rpState.server.password && rpConnections.size && !rpMayShareGamePassword) return;
       const waitingRules = rpState.members.filter((m) => m.id !== rpMemberId && !m.acceptedRules);
       if (waitingRules.length) return toast('Warte auf Regelbestätigung von: ' + waitingRules.map((m) => m.name).join(', '), true);
       const manifest = await api.sync.manifest();
       if (!rpState.server.ip) return toast('Bitte zuerst Server-IP und Port eintragen.', true);
+      const allModsSize = manifest.items.reduce((sum, item) => sum + item.size, 0);
+      if (manifest.items.length && !window.confirm(`Mit „Start RP Session“ gibst du die Mod-Liste (${manifest.items.length} ZIP-Dateien, ${fmtSize(allModsSize)}) zum Abgleich für alle verbundenen Lobby-Mitglieder frei. Fehlende Mods werden nur nach deren eigener Zustimmung übertragen. Fortfahren?`)) { rpMayShareGamePassword = false; return; }
       rpStarting = true; rpStartPending = new Set(rpConnections.keys());
       for (const c of rpConnections.values()) rpSend(c, { type: 'sync-mods', items: manifest.items });
       if (!rpStartPending.size) await rpLaunchSession();
       else toast('Mod-Abgleich läuft. Das Spiel startet nach Abschluss auf allen verbundenen Clients.');
     };
   } else {
+    q('#rp-password-request')?.addEventListener('click', () => rpSend(rpConn, { type: 'password-request' }));
     view.querySelectorAll('[data-rp-joinfarm]').forEach((b) => b.onclick = () => rpSend(rpConn, { type: 'action', action: 'joinFarm', farmId: b.dataset.rpJoinfarm }));
     view.querySelectorAll('[data-rp-apply]').forEach((b) => b.onclick = () => rpSend(rpConn, { type: 'action', action: 'applyTask', taskId: b.dataset.rpApply }));
     q('#rp-add-task')?.addEventListener('click', () => {
@@ -2088,12 +2192,13 @@ function buildNav() {
       ([label, keys]) =>
         (label ? `<div class="nav-label">${label}</div>` : '') +
         keys.map((k) => `<button class="nav-item" data-page="${k}">${pages[k].icon}<span>${pages[k].title}</span></button>`).join('')
-    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.8-beta · MIT</div>';
+    ).join('') + '<div class="nav-spacer"></div><div class="nav-foot">Version 1.0.9-beta · MIT</div>';
   nav.querySelectorAll('[data-page]').forEach((b) => (b.onclick = () => go(b.dataset.page)));
 }
 
 function go(p) {
   if (p !== 'companion' && window._toolMacroHandler) { document.removeEventListener('keydown', window._toolMacroHandler); window._toolMacroHandler = null; }
+  stopStatusPolling();
   clearTimers();
   if (p !== 'rp' && rpSaveSyncTimer) { clearInterval(rpSaveSyncTimer); rpSaveSyncTimer = null; }
   page = p;
@@ -2143,21 +2248,22 @@ function renderUpdateBanner(state) {
   const version = esc(updaterUiState.version || 'Neue Version');
   if (updaterUiState.status === 'available') {
     updateMessage.textContent = `Agri Nexus ${version} verfügbar`;
-    updateAction.textContent = 'Jetzt aktualisieren & neu starten';
+    updateAction.textContent = 'Update herunterladen';
     updateAction.disabled = false;
   } else if (updaterUiState.status === 'downloading') {
     updateMessage.textContent = `Agri Nexus ${version} wird heruntergeladen`;
     updateAction.textContent = `${updaterUiState.percent || 0} %`;
     updateAction.disabled = true;
   } else {
-    updateMessage.textContent = `Agri Nexus ${version} ist geladen – Neustart wird ausgeführt`;
-    updateAction.textContent = 'Bitte warten …';
-    updateAction.disabled = true;
+    updateMessage.textContent = `Agri Nexus ${version} ist geladen – du kannst den Launcher jetzt neu starten`;
+    updateAction.textContent = 'Jetzt neu starten';
+    updateAction.disabled = false;
   }
 }
 api.updates.onState(renderUpdateBanner);
 updateAction.onclick = () => {
   if (updaterUiState.status === 'available') api.updates.download();
+  else if (updaterUiState.status === 'downloaded') api.updates.install();
 };
 
 (async function init() {

@@ -96,10 +96,12 @@ contextBridge.exposeInMainWorld('launcher', {
     manifest: () => invoke('sync:manifest'),
     onProgress: (callback) => { const handler = (_event, value) => callback(value); ipcRenderer.on('sync:progress', handler); return () => ipcRenderer.removeListener('sync:progress', handler); },
     profile: () => invoke('sync:profile'),
+    cancelProfile: (token) => invoke('sync:cancel-profile', token),
     read: (file, offset, length) => invoke('sync:read', file, offset, length),
-    begin: (name, size) => invoke('sync:begin', name, size),
+    begin: (name, size, kind) => invoke('sync:begin', name, size, kind),
     chunk: (token, data) => invoke('sync:chunk', token, data),
-    finish: (token) => invoke('sync:finish', token)
+    cancelTransfer: (token) => invoke('sync:cancel-transfer', token),
+    finish: (token, expectedSha256) => invoke('sync:finish', token, expectedSha256)
   },
   rp: { syncSavegame: (url) => invoke('rp:savegameSync', url) }
 });
